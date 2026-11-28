@@ -1,0 +1,257 @@
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "gtest/gtest.h"
+
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/nn/init.h"
+#include "infini_train/include/nn/modules/normalization.h"
+#include "infini_train/include/optimizer.h"
+#include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/precision_check_config.h"
+
+#include "tests/common/test_utils.h"
+
+namespace infini_train {
+namespace {
+
+class TensorViewTest : public test::InfiniTrainTest {};
+
+std::vector<float> ReadValues(const Tensor &src) {
+  Tensor host(src.Dims(), src.Dtype(), Device());
+  host.CopyFrom(src);
+  const auto *data = static_cast<const float *>(host.DataPtr());
+  return {data, data + host.NumElements()};
+}
+
+TEST_P(TensorViewTest, SlicedLayoutSurvivesTheBaseAndSupportsCopies) {
+  const float values[] = {0, 1, 2, 3, 4, 5, 6, 7,
+                          8, 9, 10, 11, 12, 13, 14, 15};
+  auto base = std::make_shared<Tensor>(
+      values, std::vector<int64_t>{4, 4}, DataType::kFLOAT32, GetDevice());
+  auto adjacent = base->Slice(1, 1, 3);
+  EXPECT_TRUE(adjacent->SharesStorage(*base));
+  EXPECT_EQ(adjacent->StorageOffset(), 1);
+  EXPECT_EQ(adjacent->Strides(), (std::vector<int64_t>{4, 1}));
+  EXPECT_EQ(adjacent->SizeInBytes(), 8 * sizeof(float));
+  EXPECT_EQ(adjacent->StorageSpanBytes(), 14 * sizeof(float));
+  EXPECT_FALSE(adjacent->IsContiguous());
+
+  auto step = base->Slice(1, 0, 4, 2);
+  auto flat_step = step->View({8});
+  EXPECT_TRUE(flat_step->SharesStorage(*base));
+  EXPECT_EQ(flat_step->Strides(), (std::vector<int64_t>{2}));
+  auto flat_copy = adjacent->Reshape({8});
+  EXPECT_FALSE(flat_copy->SharesStorage(*base));
+  EXPECT_TRUE(flat_copy->IsContiguous());
+
+  base.reset();
+  EXPECT_EQ(ReadValues(*flat_step), (std::vector<float>{0, 2, 4, 6, 8, 10, 12, 14}));
+  adjacent->Fill(-1);
+  EXPECT_EQ(ReadValues(*flat_copy), (std::vector<float>{1, 2, 5, 6, 9, 10, 13, 14}));
+  EXPECT_EQ(ReadValues(*flat_step), (std::vector<float>{0, -1, 4, -1, 8, -1, 12, -1}));
+}
+
+TEST_P(TensorViewTest, ExpandedGradientAndOptimizerUpdateReachTheBase) {
+  auto parameter = std::make_shared<Tensor>(
+      std::vector<int64_t>{2, 1}, DataType::kFLOAT32, GetDevice(), true);
+  parameter->Fill(4);
+  auto view = parameter->Expand({2, 3});
+  EXPECT_EQ(view->Strides(), (std::vector<int64_t>{1, 0}));
+  EXPECT_FALSE(view->IsNonOverlapping());
+  EXPECT_TRUE(view->SharesStorage(*parameter));
+
+  auto output = view->Mul(2);
+  auto grad = std::make_shared<Tensor>(output->Dims(), output->Dtype(), GetDevice());
+  grad->Fill(1);
+  output->Backward(grad);
+  ASSERT_NE(parameter->grad(), nullptr);
+  EXPECT_EQ(ReadValues(*parameter->grad()), (std::vector<float>{6, 6}));
+
+  optimizers::SGD optimizer(std::vector<std::shared_ptr<Tensor>>{parameter}, 0.5f);
+  optimizer.Step();
+  EXPECT_EQ(ReadValues(*view), (std::vector<float>{1, 1, 1, 1, 1, 1}));
+}
+
+TEST_P(TensorViewTest, PrecisionCheckReadsExpandedCpuValues) {
+  ONLY_CPU();
+  const auto run_id = std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("test_view_precision_" + std::to_string(run_id));
+  utils::PrecisionCheckConfig config;
+  config.level = utils::PrecisionCheckLevel::kFunction;
+  config.output_path = dir.string();
+  auto &env = utils::PrecisionCheckEnv::Instance();
+  const auto previous_config = env.GetConfig();
+  env.Init(config);
+  const auto log_path =
+      std::filesystem::path(env.GetOutputPath()) / "precision_check_rank_0.log";
+  // The checker keeps its log open for the lifetime of the calling thread.
+  std::thread([] {
+    auto base = std::make_shared<Tensor>(std::vector<int64_t>{1},
+                                         DataType::kBFLOAT16);
+    base->Fill(3.0f);
+    base->Expand({8});
+  }).join();
+  env.Init(previous_config);
+
+  std::ifstream log(log_path);
+  const std::string output{std::istreambuf_iterator<char>(log),
+                           std::istreambuf_iterator<char>()};
+  log.close();
+  std::filesystem::remove_all(dir);
+  EXPECT_NE(output.find("shape=(8) min=3 max=3 mean=3 [3, 3, 3, 3, 3, 3, ...]"),
+            std::string::npos);
+}
+
+TEST_P(TensorViewTest, InitializersOnlyWriteTheSelectedElements) {
+  auto base = std::make_shared<Tensor>(
+      std::vector<int64_t>{2, 4}, DataType::kFLOAT32, GetDevice(), true);
+  base->Fill(-1);
+  auto slice = base->Narrow(1, 1, 2);
+  ASSERT_FALSE(slice->IsContiguous());
+  const auto version = base->Version()->load();
+
+  slice->Uniform(2.0f, 2.0f);
+  EXPECT_EQ(base->Version()->load(), version + 1);
+  EXPECT_EQ(ReadValues(*base),
+            (std::vector<float>{-1, 2, 2, -1, -1, 2, 2, -1}));
+  nn::init::Zeros(slice);
+  EXPECT_EQ(ReadValues(*base),
+            (std::vector<float>{-1, 0, 0, -1, -1, 0, 0, -1}));
+  nn::init::Ones(slice);
+  EXPECT_EQ(ReadValues(*base),
+            (std::vector<float>{-1, 1, 1, -1, -1, 1, 1, -1}));
+  nn::init::Normal(slice, 3.0f, 1e-6f);
+  test::ExpectTensorNear(base, {-1, 3, 3, -1, -1, 3, 3, -1}, 1e-4f);
+}
+
+TEST(TensorViewOptimizerDeathTest, RejectsOverlappingParameters) {
+  auto base = std::make_shared<Tensor>(
+      std::vector<int64_t>{2, 4}, DataType::kFLOAT32);
+  auto left = base->Narrow(1, 0, 2)->Detach();
+  auto right = base->Narrow(1, 1, 2)->Detach();
+  ASSERT_TRUE(left->IsNonOverlapping());
+  ASSERT_TRUE(right->IsNonOverlapping());
+  auto grad = std::make_shared<Tensor>(left->Dims(), left->Dtype());
+  grad->Fill(1.0f);
+  left->set_grad(grad);
+  right->set_grad(grad);
+  const std::vector<std::shared_ptr<Tensor>> params{left, right};
+
+  EXPECT_DEATH(optimizers::SGD(params, 0.5f).Step(),
+               "Optimizer parameters may overlap");
+  EXPECT_DEATH(optimizers::Adam(params).Step(),
+               "Optimizer parameters may overlap");
+}
+
+TEST_P(TensorViewTest, OptimizerAcceptsDisjointParametersInSharedStorage) {
+  auto base = std::make_shared<Tensor>(
+      std::vector<int64_t>{2, 4}, DataType::kFLOAT32, GetDevice());
+  base->Fill(4.0f);
+  auto first = base->Narrow(0, 0, 1)->Detach();
+  auto second = base->Narrow(0, 1, 1)->Detach();
+  auto grad = std::make_shared<Tensor>(first->Dims(), first->Dtype(),
+                                       GetDevice());
+  grad->Fill(2.0f);
+  first->set_grad(grad);
+  second->set_grad(grad);
+
+  optimizers::SGD optimizer(
+      std::vector<std::shared_ptr<Tensor>>{first, second}, 0.5f);
+  optimizer.Step();
+  test::ExpectTensorFloatEqual(base, 3.0f);
+}
+
+TEST_P(TensorViewTest, OptimizersWriteBackNoncontiguousParameters) {
+  auto base = std::make_shared<Tensor>(
+      std::vector<int64_t>{2, 4}, DataType::kFLOAT32, GetDevice());
+  base->Fill(4.0f);
+  auto parameter = base->Narrow(1, 1, 2)->Detach();
+  auto grad = std::make_shared<Tensor>(parameter->Dims(), parameter->Dtype(),
+                                       GetDevice());
+  grad->Fill(2.0f);
+  parameter->set_grad(grad);
+  const std::vector<std::shared_ptr<Tensor>> params{parameter};
+
+  optimizers::SGD(params, 0.5f).Step();
+  test::ExpectTensorFloatEqual(base, {4, 3, 3, 4, 4, 3, 3, 4});
+  optimizers::Adam(params, 0.5f).Step();
+  test::ExpectTensorNear(base, {4, 2.5f, 2.5f, 4, 4, 2.5f, 2.5f, 4}, 1e-6f);
+}
+
+TEST_P(TensorViewTest, BackwardUsesOnlyReachableSplitOutputsAndInputEdges) {
+  auto base = std::make_shared<Tensor>(
+      std::vector<int64_t>{2, 4}, DataType::kFLOAT32, GetDevice(), true);
+  base->Fill(1);
+  auto chunks = base->Split(std::vector<int64_t>{1, 2, 1}, 1);
+  auto unused = chunks[0]->Mul(3);
+  EXPECT_NE(unused, nullptr);
+  auto used = chunks[1]->Add(chunks[1]);
+  auto grad = std::make_shared<Tensor>(used->Dims(), used->Dtype(), GetDevice());
+  grad->Fill(1);
+  used->Backward(grad);
+  ASSERT_NE(base->grad(), nullptr);
+  EXPECT_EQ(ReadValues(*base->grad()), (std::vector<float>{0, 2, 2, 0, 0, 2, 2, 0}));
+}
+
+TEST_P(TensorViewTest, MatmulConsumesTransposedAndPaddedLayouts) {
+  const float values[] = {1, 2, 9, 3, 4, 9, 5, 6, 9};
+  auto base = std::make_shared<Tensor>(
+      values, std::vector<int64_t>{3, 3}, DataType::kFLOAT32, GetDevice());
+  auto padded = base->Narrow(1, 0, 2);
+  auto transposed = padded->Transpose(0, 1);
+  auto result = transposed->Matmul(padded);
+  EXPECT_TRUE(transposed->SharesStorage(*padded));
+  EXPECT_EQ(ReadValues(*result), (std::vector<float>{35, 44, 44, 56}));
+}
+
+TEST_P(TensorViewTest, WritesToFlatBufferUpdateOnlyAffectedParameterVersions) {
+  auto bucket = std::make_shared<Tensor>(
+      std::vector<int64_t>{6}, DataType::kFLOAT32, GetDevice());
+  auto left = std::make_shared<Tensor>(
+      std::vector<int64_t>{3}, DataType::kFLOAT32, GetDevice());
+  auto right = std::make_shared<Tensor>(
+      std::vector<int64_t>{3}, DataType::kFLOAT32, GetDevice());
+  left->SetData(*bucket, 0, false, true);
+  right->SetData(*bucket, 3 * sizeof(float), false, true);
+  auto alias = left->Detach();
+  const auto left_version = left->Version()->load();
+  const auto right_version = right->Version()->load();
+  alias->Fill(2);
+  EXPECT_EQ(left->Version()->load(), left_version + 1);
+  EXPECT_EQ(right->Version()->load(), right_version);
+  bucket->Fill(3);
+  EXPECT_EQ(left->Version()->load(), left_version + 2);
+  EXPECT_EQ(right->Version()->load(), right_version + 1);
+}
+
+TEST_P(TensorViewTest, QkvSliceCanEnterRmsNormWithoutFlatteningTokens) {
+  const float values[] = {1, 2, 3, 4, 90, 91, 5, 6, 7, 8, 92, 93};
+  auto packed = std::make_shared<Tensor>(
+      values, std::vector<int64_t>{1, 2, 6}, DataType::kFLOAT32, GetDevice());
+  auto query = packed->Narrow(2, 0, 4)->View({1, 2, 2, 2});
+  ASSERT_FALSE(query->IsContiguous());
+  nn::RMSNorm norm(2, 1e-5f, GetDevice());
+  const auto direct = ReadValues(*norm({query})[0]);
+  auto flat = query->ContiguousCopy()->View({4, 2});
+  const auto dense = ReadValues(*norm({flat})[0]);
+  ASSERT_EQ(direct.size(), dense.size());
+  for (size_t index = 0; index < direct.size(); ++index) {
+    EXPECT_NEAR(direct[index], dense[index], 1e-6f);
+  }
+}
+
+INFINI_TRAIN_REGISTER_TEST(TensorViewTest);
+
+}  // namespace
+}  // namespace infini_train

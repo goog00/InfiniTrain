@@ -1,7 +1,10 @@
 #include "infini_train/include/autograd/transform.h"
 
+#include <algorithm>
+
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -48,20 +51,14 @@ std::vector<std::shared_ptr<Tensor>> Triu::Backward(
 std::vector<std::shared_ptr<Tensor>> Transpose::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
-
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "TransposeForward"}, input, dim0_, dim1_)};
+  NoGradGuard no_grad;
+  return {input_tensors[0]->Transpose(dim0_, dim1_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Transpose::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  const auto &grad_output = grad_outputs[0];
-
-  auto device = grad_output->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "TransposeBackward"}, grad_output, dim0_, dim1_)};
+  NoGradGuard no_grad;
+  return {grad_outputs[0]->Transpose(dim0_, dim1_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Mask::Forward(
@@ -112,11 +109,8 @@ std::vector<std::shared_ptr<Tensor>> RepeatInterleave::Backward(
 std::vector<std::shared_ptr<Tensor>> Split::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
-
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::vector<std::shared_ptr<Tensor>>>(
-      {device, "SplitForward"}, input, split_size_, dim_)};
+  NoGradGuard no_grad;
+  return input_tensors[0]->Split(split_size_, dim_);
 }
 
 void Split::SetupContext(
@@ -128,10 +122,30 @@ void Split::SetupContext(
 
 std::vector<std::shared_ptr<Tensor>> Split::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  auto device = grad_outputs[0]->GetDevice();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device.type(), "SplitBackward"}, input_dims_, split_size_, dim_,
-      grad_outputs)};
+  auto first = std::find_if(grad_outputs.begin(), grad_outputs.end(),
+                            [](const auto &grad) { return grad != nullptr; });
+  CHECK(first != grad_outputs.end());
+  const auto device = (*first)->GetDevice();
+  const auto dim = dim_ < 0 ? dim_ + static_cast<int>(input_dims_.size()) : dim_;
+  auto result = std::make_shared<Tensor>(input_dims_, (*first)->Dtype(), device);
+  NoGradGuard no_grad;
+  if (std::any_of(grad_outputs.begin(), grad_outputs.end(),
+                  [](const auto &grad) { return grad == nullptr; })) {
+    result->Fill(0);
+  }
+  for (size_t index = 0; index < grad_outputs.size(); ++index) {
+    if (const auto &gradient = grad_outputs[index]) {
+      const int64_t start = static_cast<int64_t>(index) * split_size_;
+      auto destination = result->Narrow(
+          dim, start, std::min(split_size_, input_dims_[dim] - start));
+      if (gradient->Dtype() == result->Dtype()) {
+        destination->CopyFrom(*gradient);
+      } else {
+        destination->CopyFrom(gradient->To(result->Dtype()));
+      }
+    }
+  }
+  return {result};
 }
 
 std::vector<std::shared_ptr<Tensor>> Stack::Forward(
@@ -189,31 +203,25 @@ std::vector<std::shared_ptr<Tensor>> Concat::Backward(
 std::vector<std::shared_ptr<Tensor>> Slice::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
-
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "SliceForward"}, input, starts_, ends_, steps_)};
+  NoGradGuard no_grad;
+  return {input_tensors[0]->Slice(starts_, ends_, steps_)};
 }
 
 void Slice::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors,
     const std::vector<std::shared_ptr<Tensor>> &) {
-  // FIXME(dcj): only input's dim need to be saved
-  const auto &input = input_tensors[0];
-  ctx_.SaveForBackward({input});
+  input_dims_ = input_tensors[0]->Dims();
 }
 
 std::vector<std::shared_ptr<Tensor>> Slice::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  auto saved_tensors = ctx_.GetSavedTensors();
-  CHECK_EQ(saved_tensors.size(), 1);
-  const auto &input = saved_tensors[0];
-  const auto &grad_output = grad_outputs[0];
-
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "SliceBackward"}, grad_output, input, starts_, ends_, steps_)};
+  const auto &gradient = grad_outputs[0];
+  auto result = std::make_shared<Tensor>(
+      input_dims_, gradient->Dtype(), gradient->GetDevice());
+  NoGradGuard no_grad;
+  result->Fill(0);
+  result->Slice(starts_, ends_, steps_)->CopyFrom(*gradient);
+  return {result};
 }
 
 }  // namespace infini_train::autograd

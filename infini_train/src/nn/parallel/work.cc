@@ -1,6 +1,8 @@
 #include "infini_train/include/nn/parallel/work.h"
 
 #include <compare>
+#include <condition_variable>
+#include <list>
 #include <ostream>
 #include <ratio>
 #include <stdexcept>
@@ -15,9 +17,82 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/core/runtime/runtime_common.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/tensor.h"
 
 namespace infini_train::nn::parallel {
 namespace {
+
+struct PendingBuffers {
+  Device device;
+  std::shared_ptr<Work> work;
+  std::vector<std::shared_ptr<Tensor>> tensors;
+};
+
+class CollectiveBufferReclaimer {
+ public:
+  static CollectiveBufferReclaimer &Instance() {
+    static CollectiveBufferReclaimer reclaimer;
+    return reclaimer;
+  }
+
+  void Enqueue(PendingBuffers buffers) {
+    {
+      std::lock_guard lock(mutex_);
+      pending_.push_back(std::move(buffers));
+    }
+    changed_.notify_one();
+  }
+
+ private:
+  CollectiveBufferReclaimer() : worker_([this] { Run(); }) {}
+
+  ~CollectiveBufferReclaimer() {
+    {
+      std::lock_guard lock(mutex_);
+      stopping_ = true;
+    }
+    changed_.notify_one();
+    worker_.join();
+  }
+
+  void Run() {
+    std::list<PendingBuffers> active;
+    std::unique_lock lock(mutex_);
+    while (!stopping_ || !pending_.empty() || !active.empty()) {
+      if (active.empty()) {
+        changed_.wait(lock, [this] { return stopping_ || !pending_.empty(); });
+      } else {
+        changed_.wait_for(lock, std::chrono::milliseconds(1),
+                          [this] { return !pending_.empty(); });
+      }
+      active.splice(active.end(), pending_);
+      lock.unlock();
+      // Query each event so an unmatched P2P operation cannot delay
+      // reclamation of buffers for other completed transfers.
+      for (auto it = active.begin(); it != active.end();) {
+        core::DeviceGuard guard(it->device);
+        auto *runtime = core::GetDeviceGuardImpl(it->device.type());
+        const auto status = runtime->EventQuery(it->work->done_event());
+        if (status == core::RuntimeStatus::kNotReady) {
+          ++it;
+          continue;
+        }
+        if (status != core::RuntimeStatus::kSuccess) {
+          it->work->Synchronize();
+        }
+        it = active.erase(it);
+      }
+      lock.lock();
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  std::list<PendingBuffers> pending_;
+  bool stopping_ = false;
+  std::thread worker_;
+};
+
 std::exception_ptr makeRuntimeError(const char *api,
                                     core::RuntimeStatus status) {
   return std::make_exception_ptr(
@@ -40,6 +115,13 @@ Work::~Work() {
   if (done_event_) {
     impl->EventDestroy(done_event_);
   }
+}
+
+void Work::RetainTensorsUntilCompletion(
+    const std::shared_ptr<Work> &work,
+    std::vector<std::shared_ptr<Tensor>> tensors) {
+  CollectiveBufferReclaimer::Instance().Enqueue(
+      {work->device_, work, std::move(tensors)});
 }
 
 bool Work::WaitBlocking(std::chrono::milliseconds timeout) {

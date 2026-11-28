@@ -11,6 +11,7 @@
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/common/strided_index.cuh"
 
 namespace infini_train::kernels::cuda {
 namespace {
@@ -87,6 +88,16 @@ __global__ void UnaryForwardKernel(T *output, Func fn, size_t num_elements,
 
   if (idx < num_elements) {
     output[idx] = fn(input[idx]);
+  }
+}
+
+template <typename T, typename Func>
+__global__ void UnaryStridedForwardKernel(T *output, Func fn, size_t count,
+                                         const T *input, StridedIndex layout) {
+  const auto step = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       index < count; index += step) {
+    output[index] = fn(input[layout.Offset(index)]);
   }
 }
 
@@ -254,6 +265,9 @@ void LaunchKernel(Kernel &&kernel, const std::shared_ptr<Tensor> &output,
 template <typename T, typename Func, typename... Inputs>
 void LaunchForward(Func func, const std::shared_ptr<Tensor> &output,
                    const Inputs &...inputs) {
+  if (output->NumElements() == 0) {
+    return;
+  }
   auto device = output->GetDevice();
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
@@ -263,7 +277,16 @@ void LaunchForward(Func func, const std::shared_ptr<Tensor> &output,
   T *output_ptr = static_cast<T *>(output->DataPtr());
 
   if constexpr (sizeof...(inputs) == 1) {
-    // Unary case
+    const auto &input = std::get<0>(std::tie(inputs...));
+    if (!input->IsContiguous()) {
+      constexpr size_t threads = 256;
+      const auto count = output->NumElements();
+      const auto blocks = std::min((count - 1) / threads + 1, size_t{65535});
+      UnaryStridedForwardKernel<<<blocks, threads, 0, cuda_stream>>>(
+          output_ptr, func, count, static_cast<const T *>(input->DataPtr()),
+          MakeStridedIndex(*input));
+      return;
+    }
     LaunchKernel<T>(
         [&](dim3 grid, dim3 block, size_t offset, auto... ptrs) {
           UnaryForwardKernel<<<grid, block, 0, cuda_stream>>>(
@@ -300,6 +323,10 @@ void LaunchForward(Func func, const std::shared_ptr<Tensor> &output,
       // cudaMallocAsync/cudaMemcpyAsync/cudaFreeAsync that previously dominated
       // the host-side jitter floor (especially under LoRA training).
       BroadcastMeta meta = MakeBroadcastMeta(a_dims, b_dims, out_dims);
+      std::copy(input_a->Strides().begin(), input_a->Strides().end(),
+                meta.a_strides + meta.ndim - a_dims.size());
+      std::copy(input_b->Strides().begin(), input_b->Strides().end(),
+                meta.b_strides + meta.ndim - b_dims.size());
 
       LaunchKernel<T>(
           [&](dim3 grid, dim3 block, size_t /*offset*/, const T *a_ptr,
@@ -724,6 +751,9 @@ template <typename T, typename Func, typename... Inputs>
 void LaunchBackward(Func func, const std::shared_ptr<Tensor> &output,
                     const std::shared_ptr<Tensor> &grad_output,
                     const Inputs &...inputs) {
+  if (output->NumElements() == 0) {
+    return;
+  }
   auto device = output->GetDevice();
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
@@ -978,8 +1008,12 @@ std::shared_ptr<Tensor> BinaryForward(const std::shared_ptr<Tensor> &a,
                         : std::make_shared<Tensor>(b->To(promoted_type));
   // Currently a and b should have the same data type and only one-way
   // broadcasting from b to a is assumed by default
-  CHECK(a->NumElements() >= b->NumElements() &&
-        a->NumElements() % b->NumElements() == 0);
+  CHECK_GE(a->Dims().size(), b->Dims().size());
+  for (size_t axis = 0; axis < b->Dims().size(); ++axis) {
+    const auto a_axis = a->Dims().size() - b->Dims().size() + axis;
+    CHECK(b->Dims()[axis] == 1 || b->Dims()[axis] == a->Dims()[a_axis])
+        << "Incompatible broadcast dimensions";
+  }
 
   auto output =
       std::make_shared<Tensor>(a->Dims(), promoted_type, a->GetDevice());
@@ -1025,7 +1059,13 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
   // grad_output
   DataType promoted_type = PromoteDataTypes(a_dtype, b_dtype);
 
-  CHECK(a_num_elements >= b_num_elements &&
+  if (grad_output->NumElements() == 0) {
+    auto grad_a = std::make_shared<Tensor>(a_dims, promoted_type, device);
+    auto grad_b = std::make_shared<Tensor>(b_dims, promoted_type, device);
+    grad_b->Fill(0.0);
+    return {grad_a, grad_b};
+  }
+  CHECK(a_num_elements >= b_num_elements && b_num_elements != 0 &&
         a_num_elements % b_num_elements == 0);
 
   auto promote_if_needed = [&](std::shared_ptr<Tensor> &t,

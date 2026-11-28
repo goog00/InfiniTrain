@@ -170,6 +170,7 @@ class Slice : public Function {
   const std::vector<int64_t> starts_;
   const std::vector<int64_t> ends_;
   const std::vector<int64_t> steps_;
+  std::vector<int64_t> input_dims_;
 };
 
 }  // namespace infini_train::autograd

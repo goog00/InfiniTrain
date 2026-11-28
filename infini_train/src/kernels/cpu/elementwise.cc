@@ -22,9 +22,11 @@ namespace {
 std::shared_ptr<Tensor> UnaryForward(const std::shared_ptr<Tensor> &input,
                                      std::function<float(float)> unary_fn) {
   auto output = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32);
+  const bool contiguous = input->IsContiguous();
   for (int64_t idx = 0; idx < output->NumElements(); ++idx) {
     static_cast<float *>(output->DataPtr())[idx] =
-        unary_fn(static_cast<float *>(input->DataPtr())[idx]);
+        unary_fn(static_cast<const float *>(input->DataPtr())[
+            contiguous ? idx : input->LogicalOffset(idx)]);
   }
   return output;
 }
@@ -47,14 +49,19 @@ std::shared_ptr<Tensor> BinaryForward(
     std::function<float(float, float)> binary_fn) {
   // Currently a and b should have the same data type and only one-way
   // broadcasting from b to a is assumed by default
-  CHECK(a->Dtype() == b->Dtype() && a->NumElements() >= b->NumElements() &&
-        a->NumElements() % b->NumElements() == 0);
+  CHECK(a->Dtype() == b->Dtype());
   auto out_dims = a->Dims();
+  CHECK_GE(out_dims.size(), b->Dims().size());
+  for (size_t axis = 0; axis < b->Dims().size(); ++axis) {
+    const auto out_axis = out_dims.size() - b->Dims().size() + axis;
+    CHECK(b->Dims()[axis] == 1 || b->Dims()[axis] == out_dims[out_axis]);
+  }
   auto output = std::make_shared<Tensor>(out_dims, DataType::kFLOAT32);
   int64_t num_elements = output->NumElements();
 
   auto out_strides = ComputeStrides(out_dims);
-  auto b_strides = ComputeStrides(b->Dims());
+  auto b_strides = b->Strides();
+  const bool a_contiguous = a->IsContiguous();
 
   int ndim = out_dims.size();
   std::vector<int64_t> b_padded_dims = b->Dims();
@@ -72,7 +79,8 @@ std::shared_ptr<Tensor> BinaryForward(
       tmp %= out_strides[i];
       b_offset += (b_padded_dims[i] == 1 ? 0 : index) * b_strides[i];
     }
-    out_ptr[idx] = binary_fn(a_ptr[idx], b_ptr[b_offset]);
+    out_ptr[idx] = binary_fn(a_ptr[a_contiguous ? idx : a->LogicalOffset(idx)],
+                            b_ptr[b_offset]);
   }
 
   return output;

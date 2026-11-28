@@ -33,17 +33,6 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
   core::DeviceGuard guard(device);
 
   if (grad_output) {
-    if (grad_output->Dtype() != tensor_->Dtype()) {
-      LOG(WARNING) << "AccumulateGrad: grad dtype ("
-                   << kDataTypeToDesc.at(grad_output->Dtype())
-                   << ") does not match parameter dtype ("
-                   << kDataTypeToDesc.at(tensor_->Dtype())
-                   << "). This indicates a dtype mismatch in the autograd "
-                      "graph (e.g. autocast "
-                      "running before autograd). The grad is not cast and will "
-                      "be used as-is.";
-    }
-
     const bool overwrite = tensor_->ConsumeGradOverwriteFlag();
     auto pre_hook = tensor_->pre_accumulate_grad_hook();
     if (pre_hook) {
@@ -55,6 +44,9 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
       (*pre_hook)(grad_output);
     }
 
+    if (grad_output->Dtype() != tensor_->Dtype()) {
+      grad_output = std::make_shared<Tensor>(grad_output->To(tensor_->Dtype()));
+    }
     auto grad = tensor_->grad();
     if (grad) {
       if (overwrite) {
@@ -69,10 +61,7 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
         kernel.Call<void>(grad_output, learning_rate_, grad);
       }
     } else {
-      // FIXME(zbl): check whether need to do copying instead of slicing
-      auto new_grad =
-          std::make_shared<Tensor>(*grad_output.get(), 0, grad_output->Dims());
-      tensor_->set_grad(new_grad);
+      tensor_->set_grad(grad_output->ContiguousCopy());
     }
     auto post_hook = tensor_->post_accumulate_grad_hook();
     if (post_hook != nullptr) {
