@@ -131,10 +131,10 @@ void RecordStrideFeedback(const std::string &kernel, size_t operand,
   if ((entry->count & (entry->count - 1)) == 0) {
     LOG(INFO) << "Stride " << kernel << " operand=" << operand
               << " device=" << static_cast<int>(device)
-              << " dtype=" << kDataTypeToDesc.at(tensor.Dtype())
-              << " sizes=" << LayoutString(tensor.Dims())
-              << " strides=" << LayoutString(tensor.Strides())
-              << " storage_offset=" << tensor.StorageOffset()
+              << " sample_dtype=" << entry->dtype
+              << " sample_sizes=" << LayoutString(entry->sizes)
+              << " sample_strides=" << LayoutString(entry->strides)
+              << " sample_storage_offset=" << entry->storage_offset
               << " path=" << static_cast<int>(path)
               << " reason=" << reason << " count=" << entry->count
               << " materialized_bytes=" << entry->materialized_bytes;

@@ -97,9 +97,15 @@ struct TensorBuffer::StreamUses {
 #endif
 };
 
+struct TensorBuffer::ParameterVersion {
+  size_t begin;
+  size_t end;
+  std::atomic<uint64_t> counter{0};
+};
+
 struct TensorBuffer::ParameterVersions {
   std::mutex mutex;
-  std::map<std::pair<size_t, size_t>, std::weak_ptr<std::atomic<uint64_t>>> ranges;
+  std::map<std::pair<size_t, size_t>, std::weak_ptr<ParameterVersion>> ranges;
 };
 
 PrintOptions &PrintOptions::Get() {
@@ -156,8 +162,10 @@ const std::shared_ptr<std::atomic<uint64_t>> &TensorBuffer::Version() const {
   return version_;
 }
 
-std::shared_ptr<std::atomic<uint64_t>> TensorBuffer::RegisterParameterVersion(
-    size_t offset, size_t bytes) {
+std::shared_ptr<TensorBuffer::ParameterVersion>
+TensorBuffer::RegisterParameterVersion(size_t offset, size_t bytes) {
+  const auto end = CheckedAdd(offset, bytes);
+  CHECK_LE(end, Size());
   auto *ranges = parameter_versions_ptr_.load(std::memory_order_acquire);
   if (!ranges) {
     // Parameter bindings are installed when DDP builds the flat buffer.
@@ -171,16 +179,16 @@ std::shared_ptr<std::atomic<uint64_t>> TensorBuffer::RegisterParameterVersion(
     ranges = parameter_versions_.get();
   }
   std::lock_guard lock(ranges->mutex);
-  const auto key = std::make_pair(offset, offset + bytes);
+  const auto key = std::make_pair(offset, end);
   auto next = ranges->ranges.lower_bound(key);
   if (next == ranges->ranges.end() || next->first != key) {
-    CHECK(next == ranges->ranges.end() || offset + bytes <= next->first.first);
+    CHECK(next == ranges->ranges.end() || end <= next->first.first);
     CHECK(next == ranges->ranges.begin() || std::prev(next)->first.second <= offset);
   }
   auto &entry = ranges->ranges[key];
   auto version = entry.lock();
   if (!version) {
-    version = std::make_shared<std::atomic<uint64_t>>(0);
+    version = std::make_shared<ParameterVersion>(offset, end);
     entry = version;
   }
   return version;
@@ -201,7 +209,7 @@ void TensorBuffer::MarkModified(size_t offset, size_t bytes) {
     for (; it != ranges->ranges.end() && it->first.first < end; ++it) {
       if (it->first.second > offset) {
         if (auto version = it->second.lock()) {
-          version->fetch_add(1, std::memory_order_relaxed);
+          version->counter.fetch_add(1, std::memory_order_relaxed);
         }
       }
     }
@@ -276,7 +284,13 @@ Tensor::Tensor(const Tensor &tensor, size_t offset_bytes,
     offset_ = std::min(offset_, buffer_->Size());
   }
   CHECK_EQ(offset_ % kDataTypeToSize.at(dtype_), 0);
-  CHECK_LE(CheckedAdd(offset_, StorageSpanBytes()), buffer_->Size());
+  const auto end = CheckedAdd(offset_, StorageSpanBytes());
+  CHECK_LE(end, buffer_->Size());
+  if (parameter_version_ &&
+      (offset_ < parameter_version_->begin || end > parameter_version_->end)) {
+    // The storage version also observes writes to neighboring parameters.
+    parameter_version_.reset();
+  }
   (void)SizeInBytes();
   sequence_parallel_ = tensor.sequence_parallel_;
 }
@@ -400,7 +414,10 @@ bool Tensor::IsNonOverlapping() const {
 }
 
 std::shared_ptr<std::atomic<uint64_t>> Tensor::Version() const {
-  return parameter_version_ ? parameter_version_ : buffer_->Version();
+  if (parameter_version_) {
+    return {parameter_version_, &parameter_version_->counter};
+  }
+  return buffer_->Version();
 }
 
 void Tensor::MarkModified() {
@@ -853,6 +870,7 @@ void Tensor::set_grad(const std::shared_ptr<Tensor> &grad) {
     CHECK(grad->GetDevice() == GetDevice());
     CHECK(grad->Dtype() == Dtype());
     CHECK(grad->Dims() == Dims());
+    CHECK(grad->IsContiguous()) << "Gradient buffer must be contiguous";
     grad_ = grad;
   } else {
     grad_.reset();

@@ -38,10 +38,11 @@ class CollectiveBuffers {
   ~CollectiveBuffers() {
     if (!finished_) {
       if (retain_until_done_) {
-        auto *runtime = core::GetDeviceGuardImpl(device_.type());
-        runtime->SynchronizeStream(stream_);
-        // Packing can have started before the communication stream was joined.
-        runtime->SynchronizeStream(runtime->GetStream(device_));
+        // Packing or communication may already have been enqueued. Without a
+        // reliable completion event, freeing the buffers or waiting on a
+        // potentially unmatched collective is unsafe.
+        LOG(FATAL) << operation_
+                   << ": could not track completion of staged PrivateUse1 buffers";
       }
       for (const auto &entry : entries_) {
         entry.buffer->RecordStream(stream_);
@@ -113,12 +114,12 @@ class CollectiveBuffers {
     }
     auto &entry = entries_.emplace_back(Entry{tensor, tensor, write});
     if (!tensor->IsContiguous()) {
-      retain_until_done_ = device_.type() == Device::DeviceType::kPrivateUse1;
       RecordStrideFeedback(operation_, entries_.size() - 1, *tensor,
                            StridePath::kMaterialized,
                            "collective requires a flat buffer");
       entry.buffer =
           std::make_shared<Tensor>(tensor->Dims(), tensor->Dtype(), device_);
+      retain_until_done_ = device_.type() == Device::DeviceType::kPrivateUse1;
       if (read) {
         entry.buffer->CopyFrom(*tensor);
       }

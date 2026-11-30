@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <ostream>
 #include <string>
@@ -89,6 +90,18 @@ void CheckParameterWrites(const std::vector<std::shared_ptr<Tensor>> &params) {
     size_t begin;
     size_t end;
   };
+  const auto range_of = [](const Tensor &tensor) {
+    const auto begin =
+        tensor.StorageOffset() * kDataTypeToSize.at(tensor.Dtype());
+    return WriteRange{tensor.StorageIdentity(), begin,
+                      begin + tensor.StorageSpanBytes()};
+  };
+  const auto starts_before = [](const WriteRange &a, const WriteRange &b) {
+    if (a.storage != b.storage) {
+      return std::less<const TensorBuffer *>{}(a.storage, b.storage);
+    }
+    return a.begin < b.begin;
+  };
 
   std::vector<WriteRange> ranges;
   ranges.reserve(params.size());
@@ -98,19 +111,10 @@ void CheckParameterWrites(const std::vector<std::shared_ptr<Tensor>> &params) {
     }
     CHECK(param->IsNonOverlapping())
         << "Optimizer cannot update a parameter with internal overlap";
-    const auto begin =
-        param->StorageOffset() * kDataTypeToSize.at(param->Dtype());
-    ranges.push_back(
-        {param->StorageIdentity(), begin, begin + param->StorageSpanBytes()});
+    ranges.push_back(range_of(*param));
   }
 
-  std::sort(ranges.begin(), ranges.end(),
-            [](const WriteRange &a, const WriteRange &b) {
-              if (a.storage != b.storage) {
-                return std::less<const TensorBuffer *>{}(a.storage, b.storage);
-              }
-              return a.begin < b.begin;
-            });
+  std::sort(ranges.begin(), ranges.end(), starts_before);
   for (size_t i = 1; i < ranges.size(); ++i) {
     const auto &previous = ranges[i - 1];
     const auto &current = ranges[i];
@@ -119,6 +123,30 @@ void CheckParameterWrites(const std::vector<std::shared_ptr<Tensor>> &params) {
           << "Optimizer parameters may overlap in shared storage. "
           << "Byte ranges [" << previous.begin << ", " << previous.end
           << ") and [" << current.begin << ", " << current.end << ")";
+    }
+  }
+
+  for (const auto &param : params) {
+    const auto grad = param->grad();
+    if (!grad || grad->NumElements() == 0) {
+      continue;
+    }
+    if (grad->SharesStorage(*param) &&
+        grad->StorageOffset() == param->StorageOffset() &&
+        grad->Strides() == param->Strides()) {
+      // Each kernel reads this gradient at the same index it updates.
+      continue;
+    }
+    const auto read = range_of(*grad);
+    const WriteRange read_end{read.storage, read.end, read.end};
+    // Writes on this storage are disjoint. Only the last write starting
+    // before the end of the gradient can establish an overlap.
+    const auto next =
+        std::lower_bound(ranges.begin(), ranges.end(), read_end, starts_before);
+    if (next != ranges.begin()) {
+      const auto &last = *std::prev(next);
+      CHECK(last.storage != read.storage || last.end <= read.begin)
+          << "Optimizer gradient may overlap a parameter write";
     }
   }
 }

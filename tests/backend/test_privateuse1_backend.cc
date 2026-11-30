@@ -2,10 +2,12 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -14,12 +16,15 @@
 #include "gtest/gtest.h"
 
 #include "infini_train/include/autocast.h"
+#include "infini_train/include/core/ccl/ccl.h"
+#include "infini_train/include/core/ccl/ccl_common.h"
 #include "infini_train/include/core/privateuse1_backend.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/core/runtime/runtime_common.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/nn/parallel/process_group.h"
 #include "infini_train/include/nn/parallel/work.h"
 #include "infini_train/include/scalar.h"
 #include "infini_train/include/tensor.h"
@@ -29,6 +34,7 @@ namespace {
 
 int g_fake_runtime_initialize_count = 0;
 std::atomic<int> g_fake_event_sync_count{0};
+thread_local int g_event_records_before_failure = -1;
 
 class FakeStream final : public core::Stream {};
 class FakeEvent final : public core::Event {
@@ -90,6 +96,12 @@ class FakePrivateUse1GuardImpl final : public core::DeviceGuardImpl {
   void EventDestroy(core::Event *event) const override { delete event; }
 
   void EventRecord(core::Event *event, core::Stream *) const override {
+    if (g_event_records_before_failure == 0) {
+      throw std::runtime_error("Fake event record failed");
+    }
+    if (g_event_records_before_failure > 0) {
+      --g_event_records_before_failure;
+    }
     static_cast<FakeEvent *>(event)->pending->store(true);
   }
 
@@ -194,6 +206,63 @@ void InitializeFakeBackend() {
     registration.default_autocast_dtype = DataType::kBFLOAT16;
     core::RegisterPrivateUse1Backend(registration);
   });
+}
+
+class FakeCclImpl final : public core::CclImpl {
+ public:
+  Device::DeviceType Type() const override {
+    return Device::DeviceType::kPrivateUse1;
+  }
+
+  void Send(const void *, size_t, DataType, int, const core::CclComm *,
+            core::Stream *) const override {}
+};
+
+class FakeProcessGroup final : public nn::parallel::ProcessGroup {
+ public:
+  FakeProcessGroup(Device device, core::CclImpl *ccl)
+      : ProcessGroup(1, "fake") {
+    backend_ = device.type();
+    runtime_impl_ = core::GetDeviceGuardImpl(backend_);
+    ccl_impl_ = ccl;
+    devices_.push_back(device);
+    comms_.push_back(std::make_unique<core::CclComm>());
+    device_comm_map_[device.index()] = comms_.back().get();
+    InitStreams();
+  }
+};
+
+TEST(PrivateUse1BackendDeathTest, ReportsFailureToRecordStagedCompletion) {
+  EXPECT_DEATH(
+      {
+        InitializeFakeBackend();
+        const Device device(Device::DeviceType::kPrivateUse1, 0);
+        FakeCclImpl ccl;
+        FakeProcessGroup group(device, &ccl);
+        auto base = std::make_shared<Tensor>(std::vector<int64_t>{2, 3},
+                                             DataType::kFLOAT32, device);
+        base->Fill(1.0f);
+        // The ready event succeeds. Recording completion after send fails.
+        g_event_records_before_failure = 1;
+        group.Send({base->Transpose(0, 1)}, 0, true);
+      },
+      "could not track completion of staged PrivateUse1 buffers");
+}
+
+TEST(PrivateUse1BackendDeathTest, ReportsUnfinishedStagingOnShutdown) {
+  EXPECT_DEATH(
+      {
+        InitializeFakeBackend();
+        const Device device(Device::DeviceType::kPrivateUse1, 0);
+        auto *runtime = core::GetDeviceGuardImpl(device.type());
+        auto work = std::make_shared<nn::parallel::Work>(device);
+        runtime->EventRecord(work->done_event(), runtime->GetStream(device));
+        auto buffer = std::make_shared<Tensor>(std::vector<int64_t>{4},
+                                               DataType::kFLOAT32, device);
+        nn::parallel::Work::RetainTensorsUntilCompletion(work, {buffer});
+        std::exit(EXIT_SUCCESS);
+      },
+      "Timed out draining staged collective buffers at shutdown");
 }
 
 TEST(PrivateUse1BackendTest, RegistersRuntimeMetadataAndBasicKernels) {

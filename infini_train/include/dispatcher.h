@@ -32,6 +32,7 @@ struct StrideFeedback {
   StridePath path;
   size_t count = 0;
   size_t materialized_bytes = 0;
+  // Layout of the first operand seen in this group.
   std::string dtype;
   std::vector<int64_t> sizes;
   std::vector<int64_t> strides;

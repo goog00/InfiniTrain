@@ -1,8 +1,11 @@
 #include "infini_train/include/nn/parallel/work.h"
 
+#include <chrono>
 #include <compare>
 #include <condition_variable>
+#include <exception>
 #include <list>
+#include <optional>
 #include <ostream>
 #include <ratio>
 #include <stdexcept>
@@ -44,12 +47,15 @@ class CollectiveBufferReclaimer {
   }
 
  private:
+  static constexpr std::chrono::seconds kShutdownTimeout{5};
+
   CollectiveBufferReclaimer() : worker_([this] { Run(); }) {}
 
   ~CollectiveBufferReclaimer() {
     {
       std::lock_guard lock(mutex_);
-      stopping_ = true;
+      shutdown_deadline_ =
+          std::chrono::steady_clock::now() + kShutdownTimeout;
     }
     changed_.notify_one();
     worker_.join();
@@ -58,29 +64,49 @@ class CollectiveBufferReclaimer {
   void Run() {
     std::list<PendingBuffers> active;
     std::unique_lock lock(mutex_);
-    while (!stopping_ || !pending_.empty() || !active.empty()) {
+    while (true) {
       if (active.empty()) {
-        changed_.wait(lock, [this] { return stopping_ || !pending_.empty(); });
+        changed_.wait(lock, [this] {
+          return shutdown_deadline_.has_value() || !pending_.empty();
+        });
+        if (pending_.empty()) {
+          return;
+        }
       } else {
         changed_.wait_for(lock, std::chrono::milliseconds(1),
                           [this] { return !pending_.empty(); });
       }
       active.splice(active.end(), pending_);
+      const auto deadline = shutdown_deadline_;
       lock.unlock();
       // Query each event so an unmatched P2P operation cannot delay
       // reclamation of buffers for other completed transfers.
-      for (auto it = active.begin(); it != active.end();) {
-        core::DeviceGuard guard(it->device);
-        auto *runtime = core::GetDeviceGuardImpl(it->device.type());
-        const auto status = runtime->EventQuery(it->work->done_event());
-        if (status == core::RuntimeStatus::kNotReady) {
-          ++it;
-          continue;
+      try {
+        for (auto it = active.begin(); it != active.end();) {
+          core::DeviceGuard guard(it->device);
+          auto *runtime = core::GetDeviceGuardImpl(it->device.type());
+          const auto status = runtime->EventQuery(it->work->done_event());
+          if (status == core::RuntimeStatus::kNotReady) {
+            ++it;
+            continue;
+          }
+          CHECK(status == core::RuntimeStatus::kSuccess)
+              << "Staged collective completion query failed on " << it->device
+              << " with status " << core::RuntimeStatusToString(status);
+          it = active.erase(it);
         }
-        if (status != core::RuntimeStatus::kSuccess) {
-          it->work->Synchronize();
-        }
-        it = active.erase(it);
+      } catch (const std::exception &error) {
+        LOG(FATAL) << "Staged collective completion query failed: "
+                   << error.what();
+      } catch (...) {
+        LOG(FATAL) << "Staged collective completion query failed";
+      }
+      // Pending buffers may still be in use. Stop the process on timeout
+      // before destructors can free those allocations.
+      if (deadline && !active.empty()) {
+        CHECK(std::chrono::steady_clock::now() < *deadline)
+            << "Timed out draining staged collective buffers at shutdown ("
+            << active.size() << " pending)";
       }
       lock.lock();
     }
@@ -89,7 +115,7 @@ class CollectiveBufferReclaimer {
   std::mutex mutex_;
   std::condition_variable changed_;
   std::list<PendingBuffers> pending_;
-  bool stopping_ = false;
+  std::optional<std::chrono::steady_clock::time_point> shutdown_deadline_;
   std::thread worker_;
 };
 

@@ -154,6 +154,46 @@ TEST(TensorViewOptimizerDeathTest, RejectsOverlappingParameters) {
                "Optimizer parameters may overlap");
 }
 
+TEST(TensorViewOptimizerDeathTest, RejectsPartiallyAliasedGradient) {
+  const float values[] = {1, 2, 3, 4};
+  auto base = std::make_shared<Tensor>(
+      values, std::vector<int64_t>{4}, DataType::kFLOAT32);
+  auto parameter = base->Narrow(0, 1, 3)->Detach();
+  parameter->set_grad(base->Narrow(0, 0, 3));
+  const std::vector<std::shared_ptr<Tensor>> params{parameter};
+
+  EXPECT_DEATH(optimizers::SGD(params, 1.0f).Step(),
+               "Optimizer gradient may overlap a parameter write");
+  EXPECT_DEATH(optimizers::Adam(params).Step(),
+               "Optimizer gradient may overlap a parameter write");
+}
+
+TEST(TensorViewOptimizerDeathTest, RejectsGradientAliasingAnotherParameter) {
+  auto base = std::make_shared<Tensor>(std::vector<int64_t>{6},
+                                       DataType::kFLOAT32);
+  auto first = base->Narrow(0, 0, 3)->Detach();
+  auto second = base->Narrow(0, 3, 3)->Detach();
+  auto grad = std::make_shared<Tensor>(first->Dims(), first->Dtype());
+  first->set_grad(grad);
+  second->set_grad(first->Detach());
+  const std::vector<std::shared_ptr<Tensor>> params{first, second};
+
+  EXPECT_DEATH(optimizers::SGD(params, 1.0f).Step(),
+               "Optimizer gradient may overlap a parameter write");
+  EXPECT_DEATH(optimizers::Adam(params).Step(),
+               "Optimizer gradient may overlap a parameter write");
+}
+
+TEST(TensorViewDeathTest, RejectsNoncontiguousGradientBufferAtAssignment) {
+  auto parameter = std::make_shared<Tensor>(std::vector<int64_t>{2, 3},
+                                            DataType::kFLOAT32);
+  auto grad = std::make_shared<Tensor>(std::vector<int64_t>{3, 2},
+                                       DataType::kFLOAT32)
+                  ->Transpose(0, 1);
+  ASSERT_FALSE(grad->IsContiguous());
+  EXPECT_DEATH(parameter->set_grad(grad), "Gradient buffer must be contiguous");
+}
+
 TEST_P(TensorViewTest, OptimizerAcceptsDisjointParametersInSharedStorage) {
   auto base = std::make_shared<Tensor>(
       std::vector<int64_t>{2, 4}, DataType::kFLOAT32, GetDevice());
@@ -170,6 +210,22 @@ TEST_P(TensorViewTest, OptimizerAcceptsDisjointParametersInSharedStorage) {
       std::vector<std::shared_ptr<Tensor>>{first, second}, 0.5f);
   optimizer.Step();
   test::ExpectTensorFloatEqual(base, 3.0f);
+}
+
+TEST_P(TensorViewTest, OptimizerAcceptsExactAliasAndDisjointGradient) {
+  auto base = std::make_shared<Tensor>(
+      std::vector<int64_t>{6}, DataType::kFLOAT32, GetDevice());
+  base->Fill(4.0f);
+  auto parameter = base->Narrow(0, 0, 3)->Detach();
+  const std::vector<std::shared_ptr<Tensor>> params{parameter};
+
+  parameter->set_grad(parameter->Detach());
+  optimizers::SGD(params, 0.5f).Step();
+  test::ExpectTensorFloatEqual(base, {2, 2, 2, 4, 4, 4});
+
+  parameter->set_grad(base->Narrow(0, 3, 3));
+  optimizers::SGD(params, 0.5f).Step();
+  test::ExpectTensorFloatEqual(base, {0, 0, 0, 4, 4, 4});
 }
 
 TEST_P(TensorViewTest, OptimizersWriteBackNoncontiguousParameters) {
@@ -225,6 +281,12 @@ TEST_P(TensorViewTest, WritesToFlatBufferUpdateOnlyAffectedParameterVersions) {
   left->SetData(*bucket, 0, false, true);
   right->SetData(*bucket, 3 * sizeof(float), false, true);
   auto alias = left->Detach();
+  auto crossing = std::make_shared<Tensor>(
+      *left, sizeof(float), std::vector<int64_t>{3});
+  auto strided_crossing = std::make_shared<Tensor>(
+      *left, 0, std::vector<int64_t>{2}, std::vector<int64_t>{3});
+  EXPECT_EQ(crossing->Version(), bucket->Version());
+  EXPECT_EQ(strided_crossing->Version(), bucket->Version());
   const auto left_version = left->Version()->load();
   const auto right_version = right->Version()->load();
   alias->Fill(2);
@@ -233,6 +295,26 @@ TEST_P(TensorViewTest, WritesToFlatBufferUpdateOnlyAffectedParameterVersions) {
   bucket->Fill(3);
   EXPECT_EQ(left->Version()->load(), left_version + 2);
   EXPECT_EQ(right->Version()->load(), right_version + 1);
+}
+
+TEST(TensorViewDeathTest, BackwardDetectsWriteToNeighborReadByCrossRangeView) {
+  auto bucket = std::make_shared<Tensor>(std::vector<int64_t>{6},
+                                         DataType::kFLOAT32);
+  bucket->Fill(2.0f);
+  auto left = std::make_shared<Tensor>(std::vector<int64_t>{3},
+                                       DataType::kFLOAT32);
+  auto right = std::make_shared<Tensor>(left->Dims(), left->Dtype());
+  left->SetData(*bucket, 0, false, true);
+  right->SetData(*bucket, 3 * sizeof(float), false, true);
+  auto crossing = std::make_shared<Tensor>(
+      *left, sizeof(float), std::vector<int64_t>{3});
+  crossing->RequiresGrad();
+  auto output = crossing->Pow(2.0f);
+  auto grad = std::make_shared<Tensor>(output->Dims(), output->Dtype());
+  grad->Fill(1.0f);
+  right->Fill(3.0f);
+
+  EXPECT_DEATH(output->Backward(grad), "saved for backward was modified");
 }
 
 TEST_P(TensorViewTest, QkvSliceCanEnterRmsNormWithoutFlatteningTokens) {

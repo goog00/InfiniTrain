@@ -54,12 +54,15 @@ class TensorBuffer {
   Device GetDevice() const;
   size_t Size() const;
   const std::shared_ptr<std::atomic<uint64_t>> &Version() const;
-  std::shared_ptr<std::atomic<uint64_t>> RegisterParameterVersion(
-      size_t offset, size_t bytes);
   void MarkModified(size_t offset, size_t bytes);
   void RecordStream(core::Stream *stream);
 
  private:
+  friend class Tensor;
+  struct ParameterVersion;
+  std::shared_ptr<ParameterVersion> RegisterParameterVersion(size_t offset,
+                                                             size_t bytes);
+
   Device device_;
   size_t size_ = 0;
   void *data_ = nullptr;
@@ -282,7 +285,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   size_t offset_ = 0;
   std::vector<int64_t> dims_;
   std::vector<int64_t> strides_;
-  std::shared_ptr<std::atomic<uint64_t>> parameter_version_;
+  std::shared_ptr<TensorBuffer::ParameterVersion> parameter_version_;
   size_t num_elements_ = 0;
   DataType dtype_;
   bool is_view_ = false;
@@ -292,6 +295,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<Tensor> RequiresGrad();
 
   std::shared_ptr<Tensor> grad() const;
+  // An installed gradient buffer must be contiguous for in-place accumulation.
   void set_grad(const std::shared_ptr<Tensor> &grad);
 
   bool requires_grad() const;
