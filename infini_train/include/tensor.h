@@ -130,6 +130,9 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   Eigen::Map<Eigen::Matrix<float, 1, Eigen::Dynamic, Eigen::RowMajor>>
   EigenVector();
 
+  // A CPU-to-CUDA transfer may leave work queued on the selected CUDA stream.
+  // The host source can be released on return. Transfers to CPU return readable
+  // data.
   // TODO(dcj): return shared_ptr<Tensor> instead of Tensor later
   Tensor To(Device device);
   Tensor To(DataType dtype);

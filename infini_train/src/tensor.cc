@@ -17,6 +17,10 @@
 #include <sstream>
 #include <unordered_map>
 
+#ifdef USE_CUDA
+#include <cuda_runtime_api.h>
+#endif
+
 #include "Eigen/Dense"
 #include "glog/logging.h"
 
@@ -81,6 +85,38 @@ std::vector<int64_t> DenseStrides(const std::vector<int64_t> &dims) {
   }
   return strides;
 }
+
+#if defined(USE_CUDA) && CUDART_VERSION >= 12080
+bool TryEnqueueCudaUpload(void *dst, const void *src, size_t bytes,
+                          cudaStream_t stream) {
+  cudaMemcpyAttributes attributes{};
+  // The caller may modify or destroy the host storage as soon as To returns.
+  attributes.srcAccessOrder = cudaMemcpySrcAccessOrderDuringApiCall;
+  size_t attributes_index = 0;
+#if CUDART_VERSION >= 13000
+  const void *destination = dst;
+  const auto status = cudaMemcpyBatchAsync(
+      &destination, &src, &bytes, 1, &attributes, &attributes_index, 1, stream);
+#else
+  void *source = const_cast<void *>(src);
+  size_t failed_index = 0;
+  const auto status =
+      cudaMemcpyBatchAsync(&dst, &source, &bytes, 1, &attributes,
+                           &attributes_index, 1, &failed_index, stream);
+#endif
+  if (status == cudaErrorNotSupported ||
+      status == cudaErrorCallRequiresNewerDriver) {
+    // Clear this handled error before submitting work on the fallback path.
+    const auto last_status = cudaGetLastError();
+    if (last_status != status) {
+      CUDA_CHECK(last_status);
+    }
+    return false;
+  }
+  CUDA_CHECK(status);
+  return true;
+}
+#endif
 
 }  // namespace
 
@@ -513,7 +549,25 @@ Tensor Tensor::To(Device device) {
   }
 
   auto new_tensor = Tensor(dims_, dtype_, device);
-  new_tensor.CopyFrom(*this);
+  bool uploaded = false;
+#if defined(USE_CUDA) && CUDART_VERSION >= 12080
+  if (buffer_device.type() == Device::DeviceType::kCPU &&
+      device.type() == Device::DeviceType::kCUDA && NumElements() != 0 &&
+      IsContiguous()) {
+    core::DeviceGuard guard(device);
+    auto *impl = core::GetDeviceGuardImpl(device.type());
+    auto *stream =
+        static_cast<core::cuda::CudaStream *>(impl->GetStream(device));
+    uploaded = TryEnqueueCudaUpload(new_tensor.DataPtr(), DataPtr(),
+                                    SizeInBytes(), stream->cuda_stream());
+    if (uploaded) {
+      new_tensor.MarkModified();
+    }
+  }
+#endif
+  if (!uploaded) {
+    new_tensor.CopyFrom(*this);
+  }
 
   if (grad_) {
     new_tensor.grad_ = std::make_unique<Tensor>(grad_->To(device));

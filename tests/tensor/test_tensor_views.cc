@@ -61,6 +61,30 @@ TEST_P(TensorViewTest, SlicedLayoutSurvivesTheBaseAndSupportsCopies) {
   EXPECT_EQ(ReadValues(*flat_step), (std::vector<float>{0, -1, 4, -1, 8, -1, 12, -1}));
 }
 
+TEST_P(TensorViewTest, DeviceTransferSnapshotsContiguousHostView) {
+  if (GetDevice().type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "CUDA-only test";
+  }
+
+  auto uploaded = [&] {
+    const float values[] = {0, 1, 2, 3, 4, 5};
+    auto host = std::make_shared<Tensor>(values, std::vector<int64_t>{3, 2},
+                                         DataType::kFLOAT32);
+    auto view = host->Narrow(0, 1, 2);
+    EXPECT_TRUE(view->IsContiguous());
+    EXPECT_EQ(view->StorageOffset(), 2);
+
+    auto device_copy = view->To(GetDevice());
+    host->Fill(-1);
+    return device_copy;
+  }();
+
+  auto readback = uploaded.To(Device());
+  const auto *values = static_cast<const float *>(readback.DataPtr());
+  EXPECT_EQ(std::vector<float>(values, values + readback.NumElements()),
+            (std::vector<float>{2, 3, 4, 5}));
+}
+
 TEST_P(TensorViewTest, ExpandedGradientAndOptimizerUpdateReachTheBase) {
   auto parameter = std::make_shared<Tensor>(
       std::vector<int64_t>{2, 1}, DataType::kFLOAT32, GetDevice(), true);
