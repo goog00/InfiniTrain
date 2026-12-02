@@ -1,6 +1,8 @@
 #include <atomic>
-#include <latch>
+#include <chrono>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
@@ -28,21 +30,34 @@ class PendingStream {
  public:
   explicit PendingStream(core::Stream *stream)
       : stream_(static_cast<core::cuda::CudaStream *>(stream)->cuda_stream()) {
-    EXPECT_EQ(cudaLaunchHostFunc(
-                  stream_,
-                  [](void *gate) { static_cast<std::latch *>(gate)->wait(); },
-                  &gate_),
-              cudaSuccess);
+    EXPECT_EQ(cudaLaunchHostFunc(stream_, WaitForRelease, this), cudaSuccess);
   }
 
   ~PendingStream() {
-    gate_.count_down();
+    {
+      std::lock_guard lock(mutex_);
+      released_ = true;
+    }
+    release_.notify_one();
     EXPECT_EQ(cudaStreamSynchronize(stream_), cudaSuccess);
+    std::lock_guard lock(mutex_);
+    EXPECT_FALSE(timed_out_) << "CUDA stream gate expired before host release";
   }
 
  private:
+  static void WaitForRelease(void *data) {
+    auto &pending = *static_cast<PendingStream *>(data);
+    std::unique_lock lock(pending.mutex_);
+    pending.timed_out_ =
+        !pending.release_.wait_for(lock, std::chrono::seconds(10),
+                                   [&pending] { return pending.released_; });
+  }
+
   cudaStream_t stream_;
-  std::latch gate_{1};
+  std::mutex mutex_;
+  std::condition_variable release_;
+  bool released_ = false;
+  bool timed_out_ = false;
 };
 
 class StreamGuardTest : public ::testing::Test {
@@ -307,11 +322,15 @@ TEST_F(StreamGuardTest,
   auto base = std::make_shared<Tensor>(std::vector<int64_t>{8},
                                        DataType::kFLOAT32, device0_);
   base->Fill(0.0f);
-  impl_->SynchronizeStream(original_stream0_);
   auto left = base->Narrow(0, 0, 4);
   auto right = base->Narrow(0, 4, 4);
-  std::unique_ptr<core::Stream> writer(impl_->CreateStream(device0_));
-  std::unique_ptr<core::Stream> reader(impl_->CreateStream(device0_));
+  // Load the kernels before the writer stream is deliberately held pending.
+  (void)left->Mul(2.0f);
+  impl_->SynchronizeStream(original_stream0_);
+  std::unique_ptr<core::Stream> writer(
+      impl_->CreateStreamWithPriority(device0_, 0));
+  std::unique_ptr<core::Stream> reader(
+      impl_->CreateStreamWithPriority(device0_, 0));
   core::Event *ready = nullptr;
   impl_->EventCreateWithFlags(&ready, core::EventFlag::kDisableTiming);
   std::shared_ptr<Tensor> result;
@@ -351,9 +370,12 @@ TEST_F(StreamGuardTest, ReadReadIsAllowedAndWaitCoversOnlyRecordedWork) {
   auto tensor = std::make_shared<Tensor>(std::vector<int64_t>{4},
                                          DataType::kFLOAT32, device0_);
   tensor->Fill(1.0f);
+  (void)tensor->Mul(2.0f);
   impl_->SynchronizeStream(original_stream0_);
-  std::unique_ptr<core::Stream> first(impl_->CreateStream(device0_));
-  std::unique_ptr<core::Stream> second(impl_->CreateStream(device0_));
+  std::unique_ptr<core::Stream> first(
+      impl_->CreateStreamWithPriority(device0_, 0));
+  std::unique_ptr<core::Stream> second(
+      impl_->CreateStreamWithPriority(device0_, 0));
   core::Event *read_done = nullptr;
   impl_->EventCreateWithFlags(&read_done, core::EventFlag::kDisableTiming);
   {
