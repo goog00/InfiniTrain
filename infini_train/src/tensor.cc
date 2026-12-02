@@ -15,6 +15,7 @@
 #include <mutex>
 #include <numeric>
 #include <sstream>
+#include <stdexcept>
 #include <unordered_map>
 
 #ifdef USE_CUDA
@@ -27,13 +28,14 @@
 #include "infini_train/include/autograd/accumulate.h"
 #include "infini_train/include/autograd/elementwise.h"
 #include "infini_train/include/autograd/function.h"
-#include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/autograd/gather.h"
+#include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/autograd/matmul.h"
 #include "infini_train/include/autograd/outer.h"
 #include "infini_train/include/autograd/reduction.h"
 #include "infini_train/include/autograd/transform.h"
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/core/runtime/tensor_access.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -95,30 +97,46 @@ bool TryEnqueueCudaUpload(void *dst, const void *src, size_t bytes,
   size_t attributes_index = 0;
 #if CUDART_VERSION >= 13000
   const void *destination = dst;
-  const auto status = cudaMemcpyBatchAsync(
+  const auto upload_status = cudaMemcpyBatchAsync(
       &destination, &src, &bytes, 1, &attributes, &attributes_index, 1, stream);
 #else
   void *source = const_cast<void *>(src);
   size_t failed_index = 0;
-  const auto status =
+  const auto upload_status =
       cudaMemcpyBatchAsync(&dst, &source, &bytes, 1, &attributes,
                            &attributes_index, 1, &failed_index, stream);
 #endif
-  if (status == cudaErrorNotSupported ||
-      status == cudaErrorCallRequiresNewerDriver) {
+  if (upload_status == cudaErrorNotSupported ||
+      upload_status == cudaErrorCallRequiresNewerDriver) {
     // Clear this handled error before submitting work on the fallback path.
     const auto last_status = cudaGetLastError();
-    if (last_status != status) {
+    if (last_status != upload_status) {
       CUDA_CHECK(last_status);
     }
     return false;
   }
-  CUDA_CHECK(status);
+  CUDA_CHECK(upload_status);
   return true;
 }
 #endif
 
 }  // namespace
+
+#ifdef USE_CUDA
+namespace {
+struct CudaSubmission {
+  cudaStream_t stream;
+  uint64_t sequence = 0;
+};
+
+struct TrackedCudaAccess {
+  size_t begin;
+  size_t end;
+  bool write;
+  std::shared_ptr<CudaSubmission> submission;
+};
+}  // namespace
+#endif
 
 struct TensorBuffer::StreamUses {
 #ifdef USE_CUDA
@@ -130,8 +148,203 @@ struct TensorBuffer::StreamUses {
   cudaStream_t allocation_stream;
   std::mutex mutex;
   std::unordered_map<cudaStream_t, cudaEvent_t> last_use;
+  std::vector<TrackedCudaAccess> accesses;
 #endif
 };
+
+struct core::TensorAccessGuard::State {
+#ifdef USE_CUDA
+  struct Request {
+    std::shared_ptr<TensorBuffer> buffer;
+    core::Stream *stream;
+    TrackedCudaAccess access;
+  };
+
+  static thread_local State *active;
+  State *parent = nullptr;
+  bool started = false;
+  std::vector<Request> requests;
+  std::vector<std::shared_ptr<CudaSubmission>> submissions;
+#endif
+};
+
+#ifdef USE_CUDA
+thread_local core::TensorAccessGuard::State
+    *core::TensorAccessGuard::State::active = nullptr;
+#endif
+
+core::TensorAccessGuard::TensorAccessGuard(std::string_view operation)
+    : operation_(operation) {}
+
+core::TensorAccessGuard::~TensorAccessGuard() { Finish(); }
+
+void core::TensorAccessGuard::Add(const Tensor &tensor, TensorAccessMode mode,
+                                  Stream *stream) {
+#ifdef USE_CUDA
+  if (!tensor.buffer_ || !tensor.buffer_->stream_uses_ ||
+      tensor.NumElements() == 0) {
+    return;
+  }
+  if (!state_) {
+    state_ = std::make_unique<State>();
+  }
+  CHECK(!state_->started);
+  if (!stream) {
+    const auto device = tensor.GetDevice();
+    stream = GetDeviceGuardImpl(device.type())->GetStream(device);
+  }
+  const auto handle = static_cast<cuda::CudaStream *>(stream)->cuda_stream();
+  auto &submissions = state_->submissions;
+  auto match = std::find_if(
+      submissions.begin(), submissions.end(),
+      [handle](const auto &item) { return item->stream == handle; });
+  if (match == submissions.end()) {
+    submissions.push_back(
+        std::make_shared<CudaSubmission>(CudaSubmission{handle}));
+    match = std::prev(submissions.end());
+  }
+  state_->requests.push_back(
+      {tensor.buffer_,
+       stream,
+       {tensor.offset_, tensor.offset_ + tensor.StorageSpanBytes(),
+        mode != TensorAccessMode::kRead, *match}});
+#else
+  (void)tensor;
+  (void)mode;
+  (void)stream;
+#endif
+}
+
+void core::TensorAccessGuard::Begin() {
+#ifdef USE_CUDA
+  if (!state_) {
+    return;
+  }
+  CHECK(!state_->started);
+  std::lock_guard lock(cuda::CudaSubmissionMutex());
+  const auto conflicts = [](const TrackedCudaAccess &left,
+                            const TrackedCudaAccess &right) {
+    return left.submission->stream != right.submission->stream &&
+           (left.write || right.write) && left.begin < right.end &&
+           right.begin < left.end;
+  };
+  const auto reject = [&](const State::Request &request,
+                          const TrackedCudaAccess &prior) {
+    const auto &access = request.access;
+    std::ostringstream message;
+    message << operation_ << ": conflicting CUDA access to shared Storage "
+            << request.buffer.get() << ": stream " << access.submission->stream
+            << (access.write ? " writes [" : " reads [") << access.begin << ", "
+            << access.end << "), overlaps stream " << prior.submission->stream
+            << (prior.write ? " write [" : " read [") << prior.begin << ", "
+            << prior.end
+            << "); establish a stream dependency before submitting";
+    throw std::runtime_error(message.str());
+  };
+  for (const auto &request : state_->requests) {
+    const auto &access = request.access;
+    auto &previous = request.buffer->stream_uses_->accesses;
+    std::erase_if(previous, [](const auto &prior) {
+      return cuda::IsCudaAccessComplete(prior.submission->stream,
+                                        prior.submission->sequence);
+    });
+    for (const auto &prior : previous) {
+      if (!conflicts(prior, access)) {
+        continue;
+      }
+      core::DeviceGuard guard(request.buffer->GetDevice());
+      if (!cuda::IsCudaAccessOrdered(prior.submission->stream,
+                                     prior.submission->sequence,
+                                     access.submission->stream)) {
+        reject(request, prior);
+      }
+    }
+    if (state_->submissions.size() > 1) {
+      for (const auto &other : state_->requests) {
+        if (&other == &request) {
+          break;
+        }
+        if (other.buffer == request.buffer && conflicts(other.access, access)) {
+          reject(request, other.access);
+        }
+      }
+    }
+  }
+  try {
+    for (const auto &request : state_->requests) {
+      request.buffer->stream_uses_->accesses.push_back(request.access);
+    }
+  } catch (...) {
+    for (const auto &request : state_->requests) {
+      std::erase_if(request.buffer->stream_uses_->accesses,
+                    [&](const auto &prior) {
+                      return prior.submission == request.access.submission;
+                    });
+    }
+    throw;
+  }
+  state_->parent = State::active;
+  State::active = state_.get();
+  state_->started = true;
+#endif
+}
+
+void core::TensorAccessGuard::Finish() {
+#ifdef USE_CUDA
+  if (!state_ || !state_->started) {
+    return;
+  }
+  CHECK_EQ(State::active, state_.get());
+  for (const auto &request : state_->requests) {
+    request.buffer->RecordStream(request.stream);
+  }
+  {
+    std::lock_guard lock(cuda::CudaSubmissionMutex());
+    for (const auto &submission : state_->submissions) {
+      submission->sequence = cuda::PublishCudaSubmission(submission->stream);
+    }
+    for (const auto &request : state_->requests) {
+      const auto &access = request.access;
+      std::erase_if(
+          request.buffer->stream_uses_->accesses, [&](const auto &prior) {
+            return prior.submission->stream == access.submission->stream &&
+                   prior.submission->sequence != 0 &&
+                   prior.submission->sequence < access.submission->sequence &&
+                   access.begin <= prior.begin && prior.end <= access.end &&
+                   (access.write || !prior.write);
+          });
+    }
+  }
+  State::active = state_->parent;
+  state_.reset();
+#endif
+}
+
+void core::TensorAccessGuard::RecordAllocation(TensorBuffer &buffer) {
+#ifdef USE_CUDA
+  const auto stream = buffer.stream_uses_->allocation_stream;
+  std::shared_ptr<CudaSubmission> submission;
+  // An enclosing kernel can write its freshly allocated output after a
+  // nested helper returns. Keep that first access pending until it submits.
+  for (auto *scope = State::active; scope; scope = scope->parent) {
+    for (const auto &candidate : scope->submissions) {
+      if (candidate->stream == stream) {
+        submission = candidate;
+        break;
+      }
+    }
+  }
+  if (!submission) {
+    std::lock_guard lock(cuda::CudaSubmissionMutex());
+    submission = std::make_shared<CudaSubmission>(
+        CudaSubmission{stream, cuda::PublishCudaSubmission(stream)});
+  }
+  buffer.stream_uses_->accesses.push_back(
+      {0, buffer.Size(), true, std::move(submission)});
+#else
+  (void)buffer;
+#endif
+}
 
 struct TensorBuffer::ParameterVersion {
   size_t begin;
@@ -164,6 +377,16 @@ TensorBuffer::TensorBuffer(Device device, size_t size)
   }
 #endif
   impl->MallocAsync(&data_, size, stream);
+#ifdef USE_CUDA
+  if (stream_uses_) {
+    try {
+      core::TensorAccessGuard::RecordAllocation(*this);
+    } catch (...) {
+      impl->FreeAsync(data_, stream);
+      throw;
+    }
+  }
+#endif
 }
 
 TensorBuffer::~TensorBuffer() {
@@ -342,11 +565,27 @@ Tensor::Tensor(const float *data, const std::vector<int64_t> &dims,
   }
   core::DeviceGuard guard(device);
   auto *impl = core::GetDeviceGuardImpl(device.type());
+  auto *stream = impl->GetStream(device);
+  core::TensorAccessGuard access("Tensor initialization");
+  access.Add(*this, core::TensorAccessMode::kWrite, stream);
+  access.Begin();
+#if defined(USE_CUDA) && CUDART_VERSION >= 12080
+  if (device.type() == Device::DeviceType::kCUDA &&
+      TryEnqueueCudaUpload(
+          buffer_->DataPtr(), data, buffer_->Size(),
+          static_cast<core::cuda::CudaStream *>(stream)->cuda_stream())) {
+    return;
+  }
+#endif
   impl->MemcpyAsync(buffer_->DataPtr(), data, buffer_->Size(),
                     device.type() == Device::DeviceType::kCPU
                         ? core::MemcpyKind::kD2D
                         : core::MemcpyKind::kH2D,
-                    impl->GetStream(device));
+                    stream);
+  if (device.type() == Device::DeviceType::kCUDA) {
+    access.Finish();
+    impl->SynchronizeStream(stream);
+  }
 }
 
 void Tensor::SetData(const Tensor &tensor, size_t offset, bool preserve_data,
@@ -558,6 +797,9 @@ Tensor Tensor::To(Device device) {
     auto *impl = core::GetDeviceGuardImpl(device.type());
     auto *stream =
         static_cast<core::cuda::CudaStream *>(impl->GetStream(device));
+    core::TensorAccessGuard access("To");
+    access.Add(new_tensor, core::TensorAccessMode::kWrite, stream);
+    access.Begin();
     uploaded = TryEnqueueCudaUpload(new_tensor.DataPtr(), DataPtr(),
                                     SizeInBytes(), stream->cuda_stream());
     if (uploaded) {
@@ -627,6 +869,10 @@ void Tensor::CopyFrom(const Tensor &src) {
   CHECK(!is_view_ || is_leaf() || !requires_grad() ||
         !autograd::GradMode::IsEnabled())
       << "In-place CopyFrom requires no-grad for a differentiable view";
+  core::TensorAccessGuard access("CopyFrom");
+  access.Add(src, core::TensorAccessMode::kRead);
+  access.Add(*this, core::TensorAccessMode::kWrite);
+  access.Begin();
   if (MayOverlap(src)) {
     RecordStrideFeedback("CopyFrom", 0, src, StridePath::kMaterialized,
                          "source may overlap the destination");
@@ -687,8 +933,7 @@ void Tensor::CopyFrom(const Tensor &src) {
     }
   }
   MarkModified();
-  RecordStream(stream);
-  src.RecordStream(stream);
+  access.Finish();
   if (dst_dev != src_dev) {
     impl->SynchronizeStream(stream);
   }

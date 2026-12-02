@@ -40,10 +40,9 @@ inline void CheckCudaDevice(Device device) {
       "CUDA device index {} out of cache range [0, {}).", idx, kMaxGpus);
 }
 
-inline cudaEvent_t GetCudaEvent(Event *event) {
+inline CudaEvent *GetCudaEvent(Event *event) {
   auto *cuda_event = dynamic_cast<CudaEvent *>(event);
-  CHECK_NOTNULL(cuda_event);
-  return cuda_event->cuda_event();
+  return CHECK_NOTNULL(cuda_event);
 }
 
 inline cudaStream_t GetCudaStream(Stream *stream) {
@@ -202,21 +201,16 @@ void CudaGuardImpl::EventDestroy(Event *event) const {
 }
 
 void CudaGuardImpl::EventRecord(Event *event, Stream *stream) const {
-  auto cuda_event = GetCudaEvent(event);
-  auto cuda_stream = GetCudaStream(stream);
-  CUDA_CHECK(cudaEventRecord(cuda_event, cuda_stream));
+  GetCudaEvent(event)->Record(GetCudaStream(stream));
 }
 
 void CudaGuardImpl::StreamWaitEvent(Stream *stream, Event *event,
                                     uint32_t flags) const {
-  auto cuda_event = GetCudaEvent(event);
-  auto cuda_stream = GetCudaStream(stream);
-  CUDA_CHECK(cudaStreamWaitEvent(cuda_stream, cuda_event, flags));
+  GetCudaEvent(event)->WaitOn(GetCudaStream(stream), flags);
 }
 
 RuntimeStatus CudaGuardImpl::EventSynchronize(Event *event) const {
-  auto cuda_event = GetCudaEvent(event);
-  cudaError_t status = cudaEventSynchronize(cuda_event);
+  const auto status = GetCudaEvent(event)->Synchronize();
   if (status == cudaSuccess) {
     return RuntimeStatus::kSuccess;
   }
@@ -229,8 +223,7 @@ RuntimeStatus CudaGuardImpl::EventSynchronize(Event *event) const {
 }
 
 RuntimeStatus CudaGuardImpl::EventQuery(Event *event) const {
-  auto cuda_event = GetCudaEvent(event);
-  cudaError_t status = cudaEventQuery(cuda_event);
+  const auto status = GetCudaEvent(event)->Query();
   if (status == cudaSuccess) {
     return RuntimeStatus::kSuccess;
   }
@@ -244,8 +237,8 @@ RuntimeStatus CudaGuardImpl::EventQuery(Event *event) const {
 
 float CudaGuardImpl::EventElapsedTime(Event *start_event,
                                       Event *stop_event) const {
-  auto start_cuda_event = GetCudaEvent(start_event);
-  auto stop_cuda_event = GetCudaEvent(stop_event);
+  auto start_cuda_event = GetCudaEvent(start_event)->cuda_event();
+  auto stop_cuda_event = GetCudaEvent(stop_event)->cuda_event();
   float elapsed_ms = 0.0f;
   CUDA_CHECK(
       cudaEventElapsedTime(&elapsed_ms, start_cuda_event, stop_cuda_event));
@@ -263,8 +256,7 @@ void CudaGuardImpl::SynchronizeDevice(Device device) const {
 }
 
 void CudaGuardImpl::SynchronizeStream(Stream *stream) const {
-  auto cuda_stream = GetCudaStream(stream);
-  CUDA_CHECK(cudaStreamSynchronize(cuda_stream));
+  SynchronizeCudaStream(GetCudaStream(stream));
 }
 
 // blas

@@ -8,7 +8,6 @@
 #include <sstream>
 #include <string_view>
 
-#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/tensor.h"
 
 #ifdef PROFILE_MODE
@@ -49,10 +48,17 @@ std::string LayoutString(const std::vector<int64_t> &values) {
   return text.str();
 }
 
-bool WritesOperand(std::string_view name, size_t index) {
-  return (name == "Fill" && index == 0) ||
-      (name == "AccumulateGrad" && index == 2) ||
-      (name == "AdamAccumulateGrad" && index >= 1 && index <= 3);
+core::TensorAccessMode DefaultOperandAccess(std::string_view name,
+                                            size_t index) {
+  using core::TensorAccessMode;
+  if (name == "Fill" && index == 0) {
+    return TensorAccessMode::kWrite;
+  }
+  if ((name == "AccumulateGrad" && index == 2) ||
+      (name == "AdamAccumulateGrad" && index >= 1 && index <= 3)) {
+    return TensorAccessMode::kReadWrite;
+  }
+  return TensorAccessMode::kRead;
 }
 
 bool HasStridedGemm(std::string_view name, Device::DeviceType device,
@@ -141,6 +147,11 @@ void RecordStrideFeedback(const std::string &kernel, size_t operand,
   }
 }
 
+core::TensorAccessMode KernelFunction::OperandAccess(size_t index) const {
+  return index < accesses_.size() ? accesses_[index]
+                                  : DefaultOperandAccess(name_, index);
+}
+
 KernelFunction::TensorPtr KernelFunction::PrepareTensor(
     const TensorPtr &tensor, size_t index, bool returns_value) const {
   if (!tensor || name_ == "Broadcast") {
@@ -154,7 +165,7 @@ KernelFunction::TensorPtr KernelFunction::PrepareTensor(
     return tensor;
   }
   const bool force = ForceContiguousInputs();
-  if (WritesOperand(name_, index)) {
+  if (OperandAccess(index) != core::TensorAccessMode::kRead) {
     if (name_ == "Fill" && HasStridedInput(name_, *tensor, index)) {
       return tensor;
     }
@@ -195,19 +206,34 @@ void KernelFunction::FinishTensor(const TensorPtr &tensor, size_t index) const {
   if (!tensor || tensor->NumElements() == 0) {
     return;
   }
-  if (WritesOperand(name_, index)) {
+  if (OperandAccess(index) != core::TensorAccessMode::kRead) {
     tensor->MarkModified();
-  }
-  const auto device = tensor->GetDevice();
-  if (device.type() == Device::DeviceType::kCUDA) {
-    auto *impl = core::GetDeviceGuardImpl(device.type());
-    tensor->RecordStream(impl->GetStream(device));
   }
 }
 
 void KernelFunction::FinishTensors(const TensorList &tensors, size_t index) const {
   for (const auto &tensor : tensors) {
     FinishTensor(tensor, index);
+  }
+}
+
+void KernelFunction::TrackTensor(core::TensorAccessGuard &access,
+                                 const TensorPtr &tensor, size_t index) const {
+  // These wrappers submit work through the copy or kernel entry points below
+  // them. NoOp kernels only create aliases or pass gradients through.
+  if (!tensor || name_.starts_with("NoOp") || name_ == "Broadcast" ||
+      name_ == "Gather" || name_ == "Scatter" ||
+      name_ == "ReduceAddCoalesced") {
+    return;
+  }
+  access.Add(*tensor, OperandAccess(index));
+}
+
+void KernelFunction::TrackTensors(core::TensorAccessGuard &access,
+                                  const TensorList &tensors,
+                                  size_t index) const {
+  for (const auto &tensor : tensors) {
+    TrackTensor(access, tensor, index);
   }
 }
 

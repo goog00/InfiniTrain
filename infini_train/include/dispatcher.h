@@ -14,6 +14,7 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/common/common.h"
+#include "infini_train/include/core/runtime/tensor_access.h"
 #include "infini_train/include/device.h"
 #ifdef PROFILE_MODE
 #include "infini_train/include/profiler.h"
@@ -48,8 +49,12 @@ void RecordStrideFeedback(const std::string &kernel, size_t operand,
 class KernelFunction {
  public:
   template <typename FuncT>
-  KernelFunction(Device::DeviceType device, const std::string &name, FuncT func)
-      : func_ptr_(reinterpret_cast<void *>(func)), device_(device), name_(name) {}
+  KernelFunction(Device::DeviceType device, const std::string &name, FuncT func,
+                 std::vector<core::TensorAccessMode> accesses = {})
+      : func_ptr_(reinterpret_cast<void *>(func)),
+        device_(device),
+        name_(name),
+        accesses_(std::move(accesses)) {}
 
   // TODO(dcj): support auto-deduction of return type and parameter types
   template <typename RetT, class... ArgsT>
@@ -61,12 +66,17 @@ class KernelFunction {
   using TensorPtr = std::shared_ptr<Tensor>;
   using TensorList = std::vector<TensorPtr>;
 
+  core::TensorAccessMode OperandAccess(size_t index) const;
   TensorPtr PrepareTensor(const TensorPtr &tensor, size_t index,
                           bool returns_value) const;
   TensorList PrepareTensors(const TensorList &tensors, size_t index,
                             bool returns_value) const;
   void FinishTensor(const TensorPtr &tensor, size_t index) const;
   void FinishTensors(const TensorList &tensors, size_t index) const;
+  void TrackTensor(core::TensorAccessGuard &access, const TensorPtr &tensor,
+                   size_t index) const;
+  void TrackTensors(core::TensorAccessGuard &access, const TensorList &tensors,
+                    size_t index) const;
 
   template <typename Arg>
   decltype(auto) PrepareArg(std::remove_reference_t<Arg> &arg, size_t index,
@@ -92,10 +102,25 @@ class KernelFunction {
     }
   }
 
+  template <typename Arg>
+  void TrackArg(core::TensorAccessGuard &access, const Arg &arg,
+                size_t index) const {
+    if constexpr (std::is_same_v<Arg, TensorPtr>) {
+      TrackTensor(access, arg, index);
+    } else if constexpr (std::is_same_v<Arg, TensorList>) {
+      TrackTensors(access, arg, index);
+    }
+  }
+
   template <typename RetT, typename... ArgsT, size_t... Index>
   RetT CallImpl(std::index_sequence<Index...>,
                 std::remove_reference_t<ArgsT> &...args) const {
     constexpr bool returns_value = !std::is_void_v<RetT>;
+    core::TensorAccessGuard access(name_);
+    if (device_ == Device::DeviceType::kCUDA) {
+      (TrackArg(access, args, Index), ...);
+      access.Begin();
+    }
     auto prepared = std::tuple<decltype(PrepareArg<ArgsT>(args, Index, returns_value))...>(
         PrepareArg<ArgsT>(args, Index, returns_value)...);
 #ifdef PROFILE_MODE
@@ -144,6 +169,7 @@ class KernelFunction {
   void *func_ptr_ = nullptr;
   Device::DeviceType device_;
   std::string name_;
+  std::vector<core::TensorAccessMode> accesses_;
 };
 
 class Dispatcher {
@@ -157,11 +183,13 @@ class Dispatcher {
   const KernelFunction &GetKernel(KeyT key) const;
 
   template <typename FuncT>
-  void Register(const KeyT &key, FuncT &&kernel) {
+  void Register(const KeyT &key, FuncT &&kernel,
+                std::vector<core::TensorAccessMode> accesses = {}) {
     CHECK(!key_to_kernel_map_.contains(key))
         << "Kernel already registered: " << key.second
         << " on device: " << static_cast<int>(key.first);
-    key_to_kernel_map_.try_emplace(key, key.first, key.second, kernel);
+    key_to_kernel_map_.try_emplace(key, key.first, key.second, kernel,
+                                   std::move(accesses));
   }
 
   template <typename RetT, class... ArgsT>

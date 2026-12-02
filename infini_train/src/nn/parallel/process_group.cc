@@ -20,6 +20,7 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/core/runtime/runtime_common.h"
 #include "infini_train/include/core/runtime/stream_guard.h"
+#include "infini_train/include/core/runtime/tensor_access.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/parallel/global.h"
@@ -33,7 +34,10 @@ namespace {
 class CollectiveBuffers {
  public:
   CollectiveBuffers(Device device, core::Stream *stream, const char *operation)
-      : device_(device), stream_(stream), operation_(operation) {}
+      : device_(device),
+        stream_(stream),
+        operation_(operation),
+        access_(operation) {}
 
   ~CollectiveBuffers() {
     if (!finished_) {
@@ -44,10 +48,11 @@ class CollectiveBuffers {
         LOG(FATAL) << operation_
                    << ": could not track completion of staged PrivateUse1 buffers";
       }
-      for (const auto &entry : entries_) {
-        entry.buffer->RecordStream(stream_);
-        if (entry.write && entry.tensor.get() == entry.buffer.get()) {
-          entry.tensor->MarkModified();
+      if (started_) {
+        for (const auto &entry : entries_) {
+          if (entry.write && entry.tensor.get() == entry.buffer.get()) {
+            entry.tensor->MarkModified();
+          }
         }
       }
     }
@@ -65,11 +70,24 @@ class CollectiveBuffers {
     return Prepare(tensor, true, true);
   }
 
+  void Begin() {
+    for (const auto &entry : entries_) {
+      using core::TensorAccessMode;
+      const auto mode = entry.write ? (entry.read ? TensorAccessMode::kReadWrite
+                                                  : TensorAccessMode::kWrite)
+                                    : TensorAccessMode::kRead;
+      access_.Add(*entry.buffer, mode, stream_);
+      if (entry.write && entry.tensor.get() != entry.buffer.get()) {
+        access_.Add(*entry.tensor, TensorAccessMode::kWrite, stream_);
+      }
+    }
+    access_.Begin();
+    started_ = true;
+  }
+
   void Finish(const std::shared_ptr<Work> &work,
               const core::DeviceGuardImpl &runtime) {
-    // Register accesses before the last owner of a packed buffer can disappear.
     for (const auto &entry : entries_) {
-      entry.buffer->RecordStream(stream_);
       if (!entry.write) {
         continue;
       }
@@ -81,6 +99,7 @@ class CollectiveBuffers {
         entry.tensor->CopyFrom(*entry.buffer);
       }
     }
+    access_.Finish();
     runtime.EventRecord(work->done_event(), stream_);
     if (retain_until_done_) {
       // PrivateUse1 storage does not track uses on the communication stream.
@@ -101,6 +120,7 @@ class CollectiveBuffers {
   struct Entry {
     std::shared_ptr<Tensor> tensor;
     std::shared_ptr<Tensor> buffer;
+    bool read;
     bool write;
   };
 
@@ -112,7 +132,7 @@ class CollectiveBuffers {
       CHECK(tensor->IsNonOverlapping())
           << "Collective destination has possible overlap";
     }
-    auto &entry = entries_.emplace_back(Entry{tensor, tensor, write});
+    auto &entry = entries_.emplace_back(Entry{tensor, tensor, read, write});
     if (!tensor->IsContiguous()) {
       RecordStrideFeedback(operation_, entries_.size() - 1, *tensor,
                            StridePath::kMaterialized,
@@ -130,8 +150,10 @@ class CollectiveBuffers {
   Device device_;
   core::Stream *stream_;
   const char *operation_;
+  core::TensorAccessGuard access_;
   std::vector<Entry> entries_;
   bool retain_until_done_ = false;
+  bool started_ = false;
   bool finished_ = false;
 };
 
@@ -290,6 +312,7 @@ std::shared_ptr<Work> ProcessGroup::AllReduce(
   auto work = std::make_shared<Work>(device, comm);
   runtime_impl_->EventRecord(work->ready_event(), compute_stream);
   runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
+  buffers.Begin();
   ccl_impl_->AllReduce(collective_tensor->DataPtr(), collective_tensor->DataPtr(),
                        tensor->NumElements(), tensor->Dtype(), reduce_op, comm,
                        comm_stream);
@@ -328,6 +351,7 @@ std::shared_ptr<Work> ProcessGroup::Reduce(
   auto work = std::make_shared<Work>(device, comm);
   runtime_impl_->EventRecord(work->ready_event(), compute_stream);
   runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
+  buffers.Begin();
   ccl_impl_->Reduce(collective_input->DataPtr(), collective_output ? collective_output->DataPtr() : nullptr, input->NumElements(),
                     input->Dtype(), reduce_op, root_rank_in_group, comm,
                     comm_stream);
@@ -356,6 +380,7 @@ std::shared_ptr<Work> ProcessGroup::AllGather(
   auto work = std::make_shared<Work>(device, comm);
   runtime_impl_->EventRecord(work->ready_event(), compute_stream);
   runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
+  buffers.Begin();
   ccl_impl_->AllGather(collective_input->DataPtr(), collective_output->DataPtr(),
                        input->NumElements(), input->Dtype(), comm, comm_stream);
   buffers.Finish(work, *runtime_impl_);
@@ -384,6 +409,7 @@ std::shared_ptr<Work> ProcessGroup::ReduceScatter(
   auto work = std::make_shared<Work>(device, comm);
   runtime_impl_->EventRecord(work->ready_event(), compute_stream);
   runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
+  buffers.Begin();
   ccl_impl_->ReduceScatter(collective_input->DataPtr(), collective_output->DataPtr(),
                            output->NumElements(), input->Dtype(), reduce_op,
                            comm, comm_stream);
@@ -423,6 +449,7 @@ std::shared_ptr<Work> ProcessGroup::Broadcast(
   auto work = std::make_shared<Work>(device, comm);
   runtime_impl_->EventRecord(work->ready_event(), compute_stream);
   runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
+  buffers.Begin();
   for (const auto &tensor : collective_tensors) {
     CHECK_NOTNULL(tensor);
     CHECK_EQ(device, tensor->GetDevice());
@@ -500,6 +527,7 @@ std::shared_ptr<Work> ProcessGroup::Scatter(
   auto work = std::make_shared<Work>(device, comm);
   runtime_impl_->EventRecord(work->ready_event(), compute_stream);
   runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
+  buffers.Begin();
   if (is_root) {
     for (size_t tensor_idx = 0; tensor_idx < num_outputs; ++tensor_idx) {
       const auto &input_tensor =
@@ -561,6 +589,7 @@ std::shared_ptr<Work> ProcessGroup::AlltoAll(
   auto work = std::make_shared<Work>(device, comm);
   runtime_impl_->EventRecord(work->ready_event(), compute_stream);
   runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
+  buffers.Begin();
   ccl_impl_->AlltoAll(collective_input->DataPtr(), collective_output->DataPtr(),
                       input->NumElements() / world_size_, input->Dtype(), comm,
                       comm_stream);
@@ -594,6 +623,7 @@ std::shared_ptr<Work> ProcessGroup::Send(
   auto work = std::make_shared<Work>(device, comm);
   runtime_impl_->EventRecord(work->ready_event(), compute_stream);
   runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
+  buffers.Begin();
   for (const auto &tensor : collective_tensors) {
     CHECK_NOTNULL(tensor);
     CHECK_EQ(device, tensor->GetDevice());
@@ -630,6 +660,7 @@ std::shared_ptr<Work> ProcessGroup::Recv(
   auto work = std::make_shared<Work>(device, comm);
   runtime_impl_->EventRecord(work->ready_event(), compute_stream);
   runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
+  buffers.Begin();
   for (const auto &tensor : collective_tensors) {
     CHECK_NOTNULL(tensor);
     CHECK_EQ(device, tensor->GetDevice());
@@ -666,6 +697,7 @@ std::shared_ptr<Work> ProcessGroup::BatchSendRecv(const std::vector<P2POp> &ops,
   auto work = std::make_shared<Work>(device, comm);
   runtime_impl_->EventRecord(work->ready_event(), compute_stream);
   runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
+  buffers.Begin();
 
   {
     core::CclGroupGuard ccl_group_guard(backend_);
@@ -727,6 +759,17 @@ std::vector<std::shared_ptr<Tensor>> ProcessGroup::BroadCast_(
   for (const auto &tensor : input_tensors) {
     packed_inputs.push_back(PackCollectiveInput(tensor, "Broadcast", packed_inputs.size()));
   }
+  core::TensorAccessGuard access("Broadcast");
+  for (const auto &input : packed_inputs) {
+    access.Add(*input, core::TensorAccessMode::kRead, streams[root]);
+  }
+  for (size_t i = 0; i < devices.size(); ++i) {
+    for (size_t j = 0; j < input_tensors.size(); ++j) {
+      access.Add(*outputs[i * input_tensors.size() + j],
+                 core::TensorAccessMode::kWrite, streams[i]);
+    }
+  }
+  access.Begin();
   {
     core::CclGroupGuard ccl_group_guard(devices[0].type());
     for (size_t i = 0; i < devices.size(); ++i) {
@@ -741,9 +784,6 @@ std::vector<std::shared_ptr<Tensor>> ProcessGroup::BroadCast_(
                              root, comms[i], streams[i]);
       }
     }
-  }
-  for (const auto &input : packed_inputs) {
-    input->RecordStream(streams[root]);
   }
   return outputs;
 }
@@ -782,6 +822,16 @@ std::vector<std::shared_ptr<Tensor>> ProcessGroup::ReduceAddCoalesced(
       group[index] = PackCollectiveInput(group[index], "ReduceAddCoalesced", index);
     }
   }
+  core::TensorAccessGuard access("ReduceAddCoalesced");
+  for (size_t rank = 0; rank < packed_grads.size(); ++rank) {
+    for (const auto &gradient : packed_grads[rank]) {
+      access.Add(*gradient, core::TensorAccessMode::kRead, streams[rank]);
+    }
+  }
+  for (const auto &output : outputs) {
+    access.Add(*output, core::TensorAccessMode::kWrite, streams[root]);
+  }
+  access.Begin();
   {
     core::CclGroupGuard ccl_group_guard(devices[0].type());
     for (size_t i = 0; i < grads.size(); ++i) {
@@ -792,11 +842,6 @@ std::vector<std::shared_ptr<Tensor>> ProcessGroup::ReduceAddCoalesced(
                           grad->NumElements(), grad->Dtype(),
                           comm::ReduceOpType::kSum, root, comms[i], streams[i]);
       }
-    }
-  }
-  for (size_t rank = 0; rank < packed_grads.size(); ++rank) {
-    for (const auto &gradient : packed_grads[rank]) {
-      gradient->RecordStream(streams[rank]);
     }
   }
   return outputs;
@@ -825,6 +870,13 @@ std::vector<std::shared_ptr<Tensor>> ProcessGroup::Scatter_(
   for (size_t index = 0; index < split_tensors.size(); ++index) {
     split_tensors[index] = PackCollectiveInput(split_tensors[index], "Scatter", index);
   }
+  core::TensorAccessGuard access("Scatter");
+  for (size_t i = 0; i < devices.size(); ++i) {
+    access.Add(*split_tensors[i], core::TensorAccessMode::kRead,
+               streams[src_rank]);
+    access.Add(*outputs[i], core::TensorAccessMode::kWrite, streams[i]);
+  }
+  access.Begin();
   {
     core::CclGroupGuard ccl_group_guard(devices[0].type());
     for (size_t i = 0; i < devices.size(); ++i) {
@@ -835,9 +887,6 @@ std::vector<std::shared_ptr<Tensor>> ProcessGroup::Scatter_(
       ccl_impl_->Recv(outputs[i]->DataPtr(), outputs[i]->NumElements(),
                       tensor->Dtype(), src_rank, comms[i], streams[i]);
     }
-  }
-  for (const auto &input : split_tensors) {
-    input->RecordStream(streams[src_rank]);
   }
   return outputs;
 }
@@ -883,6 +932,13 @@ std::shared_ptr<Tensor> ProcessGroup::Gather(
     receivers.push_back(target->IsContiguous() ? target :
         std::make_shared<Tensor>(target->Dims(), dtype, destination));
   }
+  core::TensorAccessGuard access("Gather");
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    access.Add(*packed_inputs[i], core::TensorAccessMode::kRead, streams[i]);
+    access.Add(*receivers[i], core::TensorAccessMode::kWrite,
+               streams[dest_rank]);
+  }
+  access.Begin();
   {
     core::CclGroupGuard ccl_group_guard(devices[0].type());
     for (size_t i = 0; i < tensors.size(); ++i) {
@@ -894,11 +950,10 @@ std::shared_ptr<Tensor> ProcessGroup::Gather(
                       comms[dest_rank], streams[dest_rank]);
     }
   }
+  access.Finish();
   offset = 0;
   for (size_t index = 0; index < tensors.size(); ++index) {
-    packed_inputs[index]->RecordStream(streams[index]);
     const auto &receiver = receivers[index];
-    receiver->RecordStream(streams[dest_rank]);
     if (!receiver->SharesStorage(*output)) {
       output->Narrow(dim, offset, receiver->Dims()[dim])->CopyFrom(*receiver);
     }

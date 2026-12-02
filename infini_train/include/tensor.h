@@ -20,6 +20,7 @@
 namespace infini_train {
 namespace core {
 class Stream;
+class TensorAccessGuard;
 }  // namespace core
 
 namespace autograd {
@@ -59,6 +60,7 @@ class TensorBuffer {
 
  private:
   friend class Tensor;
+  friend class core::TensorAccessGuard;
   struct ParameterVersion;
   std::shared_ptr<ParameterVersion> RegisterParameterVersion(size_t offset,
                                                              size_t bytes);
@@ -284,6 +286,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
                               std::optional<bool> sci_mode = std::nullopt);
 
  private:
+  friend class core::TensorAccessGuard;
   std::shared_ptr<TensorBuffer> buffer_;
   size_t offset_ = 0;
   std::vector<int64_t> dims_;

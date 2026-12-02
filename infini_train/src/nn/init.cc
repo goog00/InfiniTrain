@@ -20,14 +20,9 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/autograd/grad_mode.h"
-#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/tensor.h"
-
-namespace infini_train::core {
-class Stream;
-}  // namespace infini_train::core
 
 namespace infini_train::nn::init {
 namespace {
@@ -203,27 +198,21 @@ std::shared_ptr<Tensor> Zeros(const std::shared_ptr<Tensor> &tensor) {
   return tensor;
 }
 
-#define ARANGE_CASE(DATA_TYPE, TYPE)                                   \
-  case DATA_TYPE: {                                                    \
-    std::vector<TYPE> buffer(num_elements);                            \
-    std::iota(buffer.begin(), buffer.end(), static_cast<TYPE>(start)); \
-    impl->MemcpyAsync(tensor->DataPtr(), buffer.data(),                \
-                      num_elements * sizeof(TYPE), kind, stream);      \
-    break;                                                             \
+#define ARANGE_CASE(DATA_TYPE, TYPE)                                \
+  case DATA_TYPE: {                                                 \
+    auto *data = static_cast<TYPE *>(tensor->DataPtr());            \
+    std::iota(data, data + num_elements, static_cast<TYPE>(start)); \
+    break;                                                          \
   }
 
 std::shared_ptr<Tensor> Arange(int64_t start, int64_t end, DataType dtype,
                                Device device) {
   const int64_t num_elements = end - start;
-  auto tensor = std::make_shared<Tensor>(std::vector<int64_t>{num_elements},
-                                         dtype, device);
-
-  core::DeviceGuard guard(device);
-  auto *impl = core::GetDeviceGuardImpl(device.type());
-
-  const core::MemcpyKind kind =
-      device.IsCPU() ? core::MemcpyKind::kD2D : core::MemcpyKind::kH2D;
-  core::Stream *stream = impl->GetStream(device);
+  const std::vector<int64_t> dims{num_elements};
+  if (num_elements == 0) {
+    return std::make_shared<Tensor>(dims, dtype, device);
+  }
+  auto tensor = std::make_shared<Tensor>(dims, dtype);
 
   switch (dtype) {
     ARANGE_CASE(DataType::kUINT8, uint8_t)
@@ -244,7 +233,7 @@ std::shared_ptr<Tensor> Arange(int64_t start, int64_t end, DataType dtype,
       break;
   }
 
-  return tensor;
+  return device.IsCPU() ? tensor : std::make_shared<Tensor>(tensor->To(device));
 }
 
 #undef ARANGE_CASE
