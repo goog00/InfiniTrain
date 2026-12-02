@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -13,6 +14,8 @@
 
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/init.h"
 #include "infini_train/include/nn/modules/normalization.h"
 #include "infini_train/include/optimizer.h"
@@ -293,6 +296,46 @@ TEST_P(TensorViewTest, MatmulConsumesTransposedAndPaddedLayouts) {
   auto result = transposed->Matmul(padded);
   EXPECT_TRUE(transposed->SharesStorage(*padded));
   EXPECT_EQ(ReadValues(*result), (std::vector<float>{35, 44, 44, 56}));
+}
+
+TEST_P(TensorViewTest, StackBackwardReadsNoncontiguousGradient) {
+  if (GetDevice().type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "CUDA-only test";
+  }
+
+  const std::vector<int64_t> input_dims{2, 3};
+  auto left = std::make_shared<Tensor>(input_dims, DataType::kFLOAT32,
+                                       GetDevice(), true);
+  auto right = std::make_shared<Tensor>(input_dims, DataType::kFLOAT32,
+                                        GetDevice(), true);
+  left->Fill(1.0f);
+  right->Fill(2.0f);
+  auto stacked = nn::function::Stack({left, right}, -1);
+
+  const float values[] = {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
+                          12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23};
+  auto base = std::make_shared<Tensor>(values, std::vector<int64_t>{3, 2, 4},
+                                       DataType::kFLOAT32, GetDevice());
+  auto upstream = base->Slice(-1, 1, 4, 2)->Transpose(0, 1);
+  ASSERT_FALSE(upstream->IsContiguous());
+  ASSERT_EQ(upstream->StorageOffset(), 1);
+  stacked->Backward(upstream);
+
+  test::ExpectTensorFloatEqual(left->grad(), {1, 9, 17, 5, 13, 21});
+  test::ExpectTensorFloatEqual(right->grad(), {3, 11, 19, 7, 15, 23});
+
+  const auto feedback = GetStrideFeedback();
+  if (!feedback.empty()) {
+    const auto expected_path = ForceContiguousInputs()
+                                   ? StridePath::kMaterialized
+                                   : StridePath::kDirect;
+    EXPECT_TRUE(std::ranges::any_of(
+        feedback, [expected_path](const StrideFeedback &entry) {
+          return entry.device == Device::DeviceType::kCUDA &&
+                 entry.kernel == "StackBackward" && entry.operand == 2 &&
+                 entry.path == expected_path;
+        }));
+  }
 }
 
 TEST_P(TensorViewTest, WritesToFlatBufferUpdateOnlyAffectedParameterVersions) {
