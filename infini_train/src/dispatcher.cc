@@ -183,6 +183,12 @@ KernelFunction::TensorPtr KernelFunction::PrepareTensor(
     // GEMM decides from both the matrix and batch strides.
     return tensor;
   }
+  if (!force && device_ == Device::DeviceType::kCUDA &&
+      name_ == "MulBackward" && index == 1 &&
+      HasStridedInput("Cast", *tensor, 0)) {
+    // CUDA MulBackward can combine layout conversion with type promotion.
+    return tensor;
+  }
   if (!force && HasStridedInput(name_, *tensor, index)) {
     RecordStrideFeedback(name_, index, *tensor, StridePath::kDirect,
                          "kernel accepts strides");

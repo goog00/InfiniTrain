@@ -1040,7 +1040,7 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b,
     const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims,
-    FuncA fn_a, FuncB fn_b) {
+    FuncA fn_a, FuncB fn_b, const char *left_layout_kernel = nullptr) {
   const auto a_num_elements = std::accumulate(a_dims.begin(), a_dims.end(), 1,
                                               std::multiplies<int64_t>());
   const auto b_num_elements = std::accumulate(b_dims.begin(), b_dims.end(), 1,
@@ -1067,6 +1067,19 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
   }
   CHECK(a_num_elements >= b_num_elements && b_num_elements != 0 &&
         a_num_elements % b_num_elements == 0);
+
+  if (left_layout_kernel && a_promoted && !a_promoted->IsContiguous()) {
+    if (a_promoted->Dtype() != promoted_type) {
+      RecordStrideFeedback(left_layout_kernel, 1, *a_promoted,
+                           StridePath::kDirect,
+                           "type promotion reads strided input");
+    } else {
+      RecordStrideFeedback(left_layout_kernel, 1, *a_promoted,
+                           StridePath::kMaterialized,
+                           "kernel requires contiguous input");
+      a_promoted = a_promoted->ContiguousCopy();
+    }
+  }
 
   auto promote_if_needed = [&](std::shared_ptr<Tensor> &t,
                                size_t expected_numel, DataType promoted_type) {
@@ -1487,10 +1500,11 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> MulBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
   DISPATCH_WITH_DEFAULT(
-      grad_output->Dtype(), return BinaryBackward(
-                                grad_output, a, b, a->Dims(), b->Dims(),
-                                [] __device__(auto, auto y) { return y; },
-                                [] __device__(auto x, auto) { return x; });
+      grad_output->Dtype(),
+      return BinaryBackward(
+          grad_output, a, b, a->Dims(), b->Dims(),
+          [] __device__(auto, auto y) { return y; },
+          [] __device__(auto x, auto) { return x; }, "MulBackward");
       , WRAP({
         LOG_LOC(FATAL, "CUDA MulBackward: 'Unsupported data type'");
         return {nullptr, nullptr};

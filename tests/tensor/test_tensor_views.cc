@@ -8,6 +8,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -336,6 +337,52 @@ TEST_P(TensorViewTest, StackBackwardReadsNoncontiguousGradient) {
                  entry.path == expected_path;
         }));
   }
+}
+
+TEST_P(TensorViewTest, MulBackwardPromotesStridedLeftInput) {
+  if (GetDevice().type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "CUDA-only test";
+  }
+
+  const float values[] = {90, 1, 91, 2, 92, 3, 93, 4};
+  auto base = std::make_shared<Tensor>(values, std::vector<int64_t>{2, 4},
+                                       DataType::kFLOAT32, GetDevice());
+  auto bf16_base = std::make_shared<Tensor>(base->To(DataType::kBFLOAT16));
+  auto left = bf16_base->Slice(1, 1, 4, 2);
+  ASSERT_FALSE(left->IsContiguous());
+  ASSERT_EQ(left->StorageOffset(), 1);
+
+  const float scales[] = {2, 3};
+  auto right = std::make_shared<Tensor>(scales, std::vector<int64_t>{1, 2},
+                                        DataType::kFLOAT32, GetDevice());
+  const float weights[] = {1, 2, 3, 4};
+  auto upstream = std::make_shared<Tensor>(weights, std::vector<int64_t>{2, 2},
+                                           DataType::kFLOAT32, GetDevice());
+
+  using Gradients = std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>;
+  auto check_gradients = [&](const std::shared_ptr<Tensor> &input) {
+    auto [grad_left, grad_right] = Dispatcher::Instance().Call<Gradients>(
+        {GetDevice().type(), "MulBackward"}, upstream, input, right);
+    test::ExpectTensorFloatEqual(grad_left, {2, 6, 6, 12});
+    test::ExpectTensorFloatEqual(grad_right, {10, 20});
+  };
+  check_gradients(left);
+
+  const auto feedback = GetStrideFeedback();
+  if (!feedback.empty()) {
+    const auto expected_path = ForceContiguousInputs()
+                                   ? StridePath::kMaterialized
+                                   : StridePath::kDirect;
+    EXPECT_TRUE(std::ranges::any_of(
+        feedback, [expected_path](const StrideFeedback &entry) {
+          return entry.device == Device::DeviceType::kCUDA &&
+                 entry.kernel == "MulBackward" && entry.operand == 1 &&
+                 entry.path == expected_path;
+        }));
+  }
+
+  check_gradients(left->ContiguousCopy());
+  check_gradients(base->Slice(1, 1, 4, 2));
 }
 
 TEST_P(TensorViewTest, WritesToFlatBufferUpdateOnlyAffectedParameterVersions) {
