@@ -85,7 +85,9 @@ bool HasStridedInput(std::string_view name, const Tensor &tensor, size_t operand
   }
   if (device == Device::DeviceType::kCUDA) {
     return tensor.Dims().size() <= 8 &&
-           (pointwise || (operand == 0 && name == "LayerNormForward") ||
+           (pointwise ||
+            (operand == 0 && (name == "LayerNormForward" ||
+                              name == "RepeatInterleaveBackward")) ||
             (operand == 2 && name == "StackBackward") ||
             ((operand == 0 || operand == 5) && name == "LayerNormBackward"));
   }

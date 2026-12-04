@@ -6,6 +6,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <thread>
 #include <utility>
@@ -335,6 +336,51 @@ TEST_P(TensorViewTest, StackBackwardReadsNoncontiguousGradient) {
           return entry.device == Device::DeviceType::kCUDA &&
                  entry.kernel == "StackBackward" && entry.operand == 2 &&
                  entry.path == expected_path;
+        }));
+  }
+}
+
+TEST_P(TensorViewTest, RepeatInterleaveBackwardReadsNoncontiguousGradient) {
+  if (GetDevice().type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "CUDA-only test";
+  }
+
+  std::vector<float> values(32);
+  std::iota(values.begin(), values.end(), 0.0f);
+  auto base = std::make_shared<Tensor>(values.data(),
+                                       std::vector<int64_t>{1, 1, 8, 2, 2},
+                                       DataType::kFLOAT32, GetDevice());
+  auto upstream = base->Slice(2, 1, 8, 2)->Transpose(3, 4);
+  ASSERT_FALSE(upstream->IsContiguous());
+  ASSERT_EQ(upstream->StorageOffset(), 4);
+  ASSERT_EQ(upstream->Strides()[2], 8);
+
+  auto check_gradient = [&](const std::shared_ptr<Tensor> &gradient,
+                            const std::vector<float> &expected) {
+    auto input =
+        std::make_shared<Tensor>(std::vector<int64_t>{1, 1, 2, 2, 2},
+                                 DataType::kFLOAT32, GetDevice(), true);
+    input->Fill(1.0f);
+    input->RepeatInterleave(2, 2)->Backward(gradient);
+    test::ExpectTensorFloatEqual(input->grad(), expected);
+  };
+  const std::vector<float> expected{16, 20, 18, 22, 48, 52, 50, 54};
+  check_gradient(upstream, expected);
+  check_gradient(upstream->ContiguousCopy(), expected);
+  auto expanded = upstream->Narrow(2, 0, 1)->Expand(upstream->Dims());
+  ASSERT_EQ(expanded->Strides()[2], 0);
+  check_gradient(expanded, {8, 12, 10, 14, 8, 12, 10, 14});
+
+  const auto feedback = GetStrideFeedback();
+  if (!feedback.empty()) {
+    const auto expected_path = ForceContiguousInputs()
+                                   ? StridePath::kMaterialized
+                                   : StridePath::kDirect;
+    EXPECT_TRUE(std::ranges::any_of(
+        feedback, [expected_path](const StrideFeedback &entry) {
+          return entry.device == Device::DeviceType::kCUDA &&
+                 entry.kernel == "RepeatInterleaveBackward" &&
+                 entry.operand == 0 && entry.path == expected_path;
         }));
   }
 }
