@@ -340,6 +340,22 @@ TEST_P(TensorViewTest, StackBackwardReadsNoncontiguousGradient) {
   }
 }
 
+TEST_P(TensorViewTest, RepeatInterleaveForwardReadsNoncontiguousView) {
+  if (!GetDevice().IsCUDA()) {
+    GTEST_SKIP() << "CUDA-only test";
+  }
+  const float values[] = {0, 1, 2, 3, 4, 5, 6, 7};
+  auto base = std::make_shared<Tensor>(values, std::vector<int64_t>{4, 2},
+                                       DataType::kFLOAT32, GetDevice());
+  auto view = base->Slice(0, 1, 4, 2)->Transpose(0, 1);
+  ASSERT_FALSE(view->IsContiguous());
+  ASSERT_EQ(view->StorageOffset(), 2);
+  test::ExpectTensorFloatEqual(view->RepeatInterleave(2, 0),
+                               {2, 6, 2, 6, 3, 7, 3, 7});
+  test::ExpectTensorFloatEqual(view->RepeatInterleave(2, 1),
+                               {2, 2, 6, 6, 3, 3, 7, 7});
+}
+
 TEST_P(TensorViewTest, RepeatInterleaveBackwardReadsNoncontiguousGradient) {
   if (GetDevice().type() != Device::DeviceType::kCUDA) {
     GTEST_SKIP() << "CUDA-only test";
