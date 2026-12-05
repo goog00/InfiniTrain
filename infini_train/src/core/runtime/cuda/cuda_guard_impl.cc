@@ -1,8 +1,15 @@
 #include "infini_train/src/core/runtime/cuda/cuda_guard_impl.h"
 
 #include <array>
+#include <charconv>
+#include <cstdlib>
+#include <format>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <string_view>
+#include <system_error>
 #include <vector>
 
 #include "infini_train/include/common/cuda/common_cuda.h"
@@ -30,6 +37,57 @@ static thread_local std::array<std::shared_ptr<CudaBlasHandle>, kMaxGpus>
     cuda_blas_handles;
 
 static std::array<std::once_flag, kMaxGpus> device_stream_flags;
+
+void ConfigureMemPool(int device_index) {
+  constexpr char kThresholdEnv[] =
+      "INFINITRAIN_CUDA_MEMPOOL_RELEASE_THRESHOLD_MIB";
+  std::string name = std::format("{}_{}", kThresholdEnv, device_index);
+  const char *value = std::getenv(name.c_str());
+  if (value == nullptr) {
+    name = kThresholdEnv;
+    value = std::getenv(name.c_str());
+  }
+
+  int supported = 0;
+  CUDA_CHECK(cudaDeviceGetAttribute(&supported, cudaDevAttrMemoryPoolsSupported,
+                                    device_index));
+  if (!supported) {
+    CHECK(value == nullptr)
+        << name << " requires CUDA memory pool support on device "
+        << device_index;
+    return;
+  }
+
+  cudaMemPool_t pool;
+  CUDA_CHECK(cudaDeviceGetDefaultMemPool(&pool, device_index));
+  if (value != nullptr) {
+    const std::string_view input(value);
+    const auto *end = input.data() + input.size();
+    cuuint64_t mib = 0;
+    const auto [ptr, ec] = std::from_chars(input.data(), end, mib);
+    CHECK(ec == std::errc{} && ptr == end &&
+          mib <= std::numeric_limits<cuuint64_t>::max() / kBytesPerMB)
+        << name << "='" << input
+        << "' must be a nonnegative decimal MiB count that fits in 64-bit "
+           "bytes";
+    cuuint64_t bytes = mib * kBytesPerMB;
+    CUDA_CHECK(
+        cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &bytes));
+  }
+  cuuint64_t actual = 0;
+  CUDA_CHECK(
+      cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &actual));
+  LOG(INFO) << std::format(
+      "CUDA mempool device={} requested_mib={} actual_bytes={}", device_index,
+      value == nullptr ? "unset" : value, actual);
+}
+
+// All framework streams, including those passed to kernels that allocate
+// directly with cudaMallocAsync, go through one of these creation paths.
+void ConfigureMemPoolOnce(int device_index) {
+  static std::array<std::once_flag, kMaxGpus> flags;
+  std::call_once(flags.at(device_index), ConfigureMemPool, device_index);
+}
 
 inline void CheckCudaDevice(Device device) {
   CHECK(device.type() == Device::DeviceType::kCUDA) << std::format(
@@ -59,6 +117,7 @@ void CudaGuardImpl::InitSingleStream(Device device) {
   CUDA_CHECK(cudaGetDevice(&current_device));
   CUDA_CHECK(cudaSetDevice(device.index()));
 
+  ConfigureMemPoolOnce(device.index());
   cuda_streams[device.index()] = std::make_unique<CudaStream>();
   current_streams[device.index()] = cuda_streams[device.index()].get();
 
@@ -152,6 +211,7 @@ Stream *CudaGuardImpl::CreateStream(Device device) const {
   CUDA_CHECK(cudaGetDevice(&current_device));
   CUDA_CHECK(cudaSetDevice(device.index()));
 
+  ConfigureMemPoolOnce(device.index());
   Stream *stream = new CudaStream();
 
   CUDA_CHECK(cudaSetDevice(current_device));
@@ -165,6 +225,7 @@ Stream *CudaGuardImpl::CreateStreamWithPriority(Device device,
   CUDA_CHECK(cudaGetDevice(&current_device));
   CUDA_CHECK(cudaSetDevice(device.index()));
 
+  ConfigureMemPoolOnce(device.index());
   Stream *stream = new CudaStream(priority);
 
   CUDA_CHECK(cudaSetDevice(current_device));
