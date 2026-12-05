@@ -286,6 +286,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
                               std::optional<bool> sci_mode = std::nullopt);
 
  private:
+  friend class autograd::AccumulateGrad;
   friend class core::TensorAccessGuard;
   std::shared_ptr<TensorBuffer> buffer_;
   size_t offset_ = 0;

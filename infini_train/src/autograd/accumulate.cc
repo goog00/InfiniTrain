@@ -1,7 +1,9 @@
 #include "infini_train/include/autograd/accumulate.h"
 
+#include <cstdlib>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 #include "glog/logging.h"
@@ -61,6 +63,19 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
         kernel.Call<void>(grad_output, learning_rate_, grad);
       }
     } else {
+      static const bool trace_first_grad = [] {
+        const auto *value = std::getenv("INFINITRAIN_TRACE_FIRST_GRAD");
+        return value && std::string_view(value) == "1";
+      }();
+      if (trace_first_grad) {
+        // The input vector retains one reference until Backward returns.
+        const long local_refs = grad_output == grad_outputs[0] ? 2 : 1;
+        LOG(INFO) << "FirstGradCopy bytes=" << grad_output->SizeInBytes()
+                  << " contiguous=" << grad_output->IsContiguous()
+                  << " tensor_refs=" << grad_output.use_count()
+                  << " local_refs=" << local_refs
+                  << " storage_refs=" << grad_output->buffer_.use_count();
+      }
       tensor_->set_grad(grad_output->ContiguousCopy());
     }
     auto post_hook = tensor_->post_accumulate_grad_hook();
