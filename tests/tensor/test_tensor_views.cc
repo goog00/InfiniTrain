@@ -14,6 +14,7 @@
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/autograd/accumulate.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -109,6 +110,84 @@ TEST_P(TensorViewTest, ExpandedGradientAndOptimizerUpdateReachTheBase) {
   optimizers::SGD optimizer(std::vector<std::shared_ptr<Tensor>>{parameter}, 0.5f);
   optimizer.Step();
   EXPECT_EQ(ReadValues(*view), (std::vector<float>{1, 1, 1, 1, 1, 1}));
+}
+
+TEST_P(TensorViewTest, FirstGradientAccumulatesFromAnIndependentTemporary) {
+  const std::vector<int64_t> shape{2, 2};
+  const float initial[] = {1, 2, 3, 4};
+  const float next[] = {10, 20, 30, 40};
+  auto parameter =
+      std::make_shared<Tensor>(shape, DataType::kFLOAT32, GetDevice(), true);
+
+  parameter->grad_accumulator()->Backward({std::make_shared<Tensor>(
+      initial, shape, DataType::kFLOAT32, GetDevice())});
+  test::ExpectTensorFloatEqual(parameter->grad(), {1, 2, 3, 4});
+  parameter->grad_accumulator()->Backward(
+      {std::make_shared<Tensor>(next, shape, DataType::kFLOAT32, GetDevice())});
+  test::ExpectTensorFloatEqual(parameter->grad(), {11, 22, 33, 44});
+}
+
+TEST_P(TensorViewTest, FirstGradientKeepsContiguousSourceViewUnchanged) {
+  const float values[] = {1, 2, 3, 4, 5, 6};
+  auto base = std::make_shared<Tensor>(values, std::vector<int64_t>{3, 2},
+                                       DataType::kFLOAT32, GetDevice());
+  auto view = base->Narrow(0, 1, 2);
+  ASSERT_TRUE(view->IsContiguous());
+  ASSERT_TRUE(view->SharesStorage(*base));
+  ASSERT_EQ(view->StorageOffset(), 2);
+  auto parameter = std::make_shared<Tensor>(view->Dims(), DataType::kFLOAT32,
+                                            GetDevice(), true);
+
+  parameter->grad_accumulator()->Backward({view});
+  test::ExpectTensorFloatEqual(parameter->grad(), {3, 4, 5, 6});
+  auto next =
+      std::make_shared<Tensor>(view->Dims(), DataType::kFLOAT32, GetDevice());
+  next->Fill(10);
+  parameter->grad_accumulator()->Backward({next});
+  test::ExpectTensorFloatEqual(parameter->grad(), {13, 14, 15, 16});
+  test::ExpectTensorFloatEqual(base, {1, 2, 3, 4, 5, 6});
+}
+
+TEST_P(TensorViewTest, FirstGradientAcceptsNoncontiguousInput) {
+  const float values[] = {1, 2, 3, 4, 5, 6};
+  auto base = std::make_shared<Tensor>(values, std::vector<int64_t>{3, 2},
+                                       DataType::kFLOAT32, GetDevice());
+  auto view = base->Transpose(0, 1);
+  ASSERT_FALSE(view->IsContiguous());
+  auto parameter = std::make_shared<Tensor>(view->Dims(), DataType::kFLOAT32,
+                                            GetDevice(), true);
+
+  parameter->grad_accumulator()->Backward({view});
+  ASSERT_NE(parameter->grad(), nullptr);
+  EXPECT_TRUE(parameter->grad()->IsContiguous());
+  test::ExpectTensorFloatEqual(parameter->grad(), {1, 3, 5, 2, 4, 6});
+}
+
+TEST_P(TensorViewTest, FirstGradientIsolatesParametersWithOverlappingInputs) {
+  const std::vector<int64_t> shape{3};
+  const float values[] = {1, 2, 3, 4};
+  auto base = std::make_shared<Tensor>(values, std::vector<int64_t>{4},
+                                       DataType::kFLOAT32, GetDevice());
+  auto left = base->Narrow(0, 0, 3);
+  auto right = base->Narrow(0, 1, 3);
+  ASSERT_TRUE(left->IsContiguous());
+  ASSERT_TRUE(right->IsContiguous());
+  ASSERT_TRUE(left->MayOverlap(*right));
+  auto first =
+      std::make_shared<Tensor>(shape, DataType::kFLOAT32, GetDevice(), true);
+  auto second =
+      std::make_shared<Tensor>(shape, DataType::kFLOAT32, GetDevice(), true);
+
+  first->grad_accumulator()->Backward({left});
+  second->grad_accumulator()->Backward({right});
+  test::ExpectTensorFloatEqual(first->grad(), {1, 2, 3});
+  test::ExpectTensorFloatEqual(second->grad(), {2, 3, 4});
+
+  auto next = std::make_shared<Tensor>(shape, DataType::kFLOAT32, GetDevice());
+  next->Fill(10);
+  first->grad_accumulator()->Backward({next});
+  test::ExpectTensorFloatEqual(first->grad(), {11, 12, 13});
+  test::ExpectTensorFloatEqual(second->grad(), {2, 3, 4});
 }
 
 TEST_P(TensorViewTest, PrecisionCheckReadsExpandedCpuValues) {
