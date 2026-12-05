@@ -29,8 +29,12 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Forward(
 std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
-  auto grad_output = grad_outputs[0];
+  Accumulate(grad_outputs.front(), false);
+  return {};
+}
 
+void AccumulateGrad::Accumulate(std::shared_ptr<Tensor> grad_output,
+                                bool can_transfer) {
   auto device = tensor_->GetDevice();
   core::DeviceGuard guard(device);
 
@@ -41,12 +45,13 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
       if (pre_hook->TryBypassAccumulate(tensor_, grad_output, overwrite,
                                         learning_rate_)) {
         tensor_->ResetAccumulator();
-        return {};
+        return;
       }
       (*pre_hook)(grad_output);
     }
 
-    if (grad_output->Dtype() != tensor_->Dtype()) {
+    const bool cast = grad_output->Dtype() != tensor_->Dtype();
+    if (cast) {
       grad_output = std::make_shared<Tensor>(grad_output->To(tensor_->Dtype()));
     }
     auto grad = tensor_->grad();
@@ -63,20 +68,24 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
         kernel.Call<void>(grad_output, learning_rate_, grad);
       }
     } else {
+      const bool reuse =
+          can_transfer && !pre_hook && !tensor_->post_accumulate_grad_hook() &&
+          grad_output.use_count() == 1 && grad_output->CanReuseAsCudaGradient();
       static const bool trace_first_grad = [] {
         const auto *value = std::getenv("INFINITRAIN_TRACE_FIRST_GRAD");
         return value && std::string_view(value) == "1";
       }();
       if (trace_first_grad) {
-        // The input vector retains one reference until Backward returns.
-        const long local_refs = grad_output == grad_outputs[0] ? 2 : 1;
-        LOG(INFO) << "FirstGradCopy bytes=" << grad_output->SizeInBytes()
+        const long local_refs = can_transfer || cast ? 1 : 2;
+        LOG(INFO) << (reuse ? "FirstGradReuse" : "FirstGradCopy")
+                  << " bytes=" << grad_output->SizeInBytes()
                   << " contiguous=" << grad_output->IsContiguous()
                   << " tensor_refs=" << grad_output.use_count()
                   << " local_refs=" << local_refs
                   << " storage_refs=" << grad_output->buffer_.use_count();
       }
-      tensor_->set_grad(grad_output->ContiguousCopy());
+      tensor_->set_grad(reuse ? grad_output->Detach()
+                              : grad_output->ContiguousCopy());
     }
     auto post_hook = tensor_->post_accumulate_grad_hook();
     if (post_hook != nullptr) {
@@ -84,6 +93,5 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
     }
     tensor_->ResetAccumulator();
   }
-  return {};
 }
 }  // namespace infini_train::autograd

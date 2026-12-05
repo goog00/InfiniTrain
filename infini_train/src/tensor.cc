@@ -678,6 +678,27 @@ std::shared_ptr<Tensor> Tensor::Detach() const {
   return std::make_shared<Tensor>(*this, 0, dims_);
 }
 
+bool Tensor::CanReuseAsCudaGradient() const {
+#ifdef USE_CUDA
+  if (buffer_.use_count() != 1 || is_view_ || offset_ != 0 ||
+      SizeInBytes() != buffer_->Size() || !IsContiguous() ||
+      !buffer_->stream_uses_) {
+    return false;
+  }
+  const auto device = GetDevice();
+  const auto *impl = core::GetDeviceGuardImpl(device.type());
+  const auto *stream =
+      static_cast<core::cuda::CudaStream *>(impl->GetStream(device));
+  auto &uses = *buffer_->stream_uses_;
+  std::lock_guard lock(uses.mutex);
+  // The allocation stream orders all recorded uses of an eligible buffer.
+  return uses.allocation_stream == stream->cuda_stream() &&
+         uses.last_use.empty();
+#else
+  return false;
+#endif
+}
+
 void Tensor::Fill(Scalar value) {
   if (NumElements() == 0) {
     return;

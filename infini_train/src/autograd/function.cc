@@ -1,7 +1,9 @@
 #include "infini_train/include/autograd/function.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <ostream>
+#include <string_view>
 #include <unordered_map>
 
 #include "glog/logging.h"
@@ -303,16 +305,34 @@ struct Function::BackwardState {
   };
 
   std::unordered_map<Function *, Pending> pending;
+  bool can_transfer_leaf_gradients = false;
 };
 
 void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
                                int grad_output_idx) {
+  static const bool reuse_first_grad = [] {
+    const auto *value = std::getenv("INFINITRAIN_REUSE_FIRST_GRAD");
+    return value && std::string_view(value) == "1";
+  }();
   BackwardState state;
+  state.can_transfer_leaf_gradients =
+      reuse_first_grad && tls_saved_tensor_hooks.empty();
   state.pending[this].edges = 1;
   std::vector<Function *> reachable{this};
   while (!reachable.empty()) {
     auto *function = reachable.back();
     reachable.pop_back();
+    if (state.can_transfer_leaf_gradients) {
+      // Hooks can retain or observe gradients outside the engine's queues.
+      state.can_transfer_leaf_gradients =
+          function->backward_pre_hooks_.empty() &&
+          function->backward_post_hooks_.empty() &&
+          std::none_of(function->ctx_.saved_tensor_entries_.begin(),
+                       function->ctx_.saved_tensor_entries_.end(),
+                       [](const auto &entry) {
+                         return static_cast<bool>(entry.unpack);
+                       });
+    }
     for (const auto &[next, output_idx] : function->next_functions_) {
       if (!next) {
         continue;
@@ -371,6 +391,10 @@ void Function::ReceiveGradient(BackwardState &state,
                             [](const auto &output) { return output != nullptr; });
   if (first != grad_outputs.end()) {
     core::DeviceGuard guard((*first)->GetDevice());
+    if (state.can_transfer_leaf_gradients &&
+        (!backward_pre_hooks_.empty() || !backward_post_hooks_.empty())) {
+      state.can_transfer_leaf_gradients = false;
+    }
     for (const auto &hook : backward_pre_hooks_) {
       if (hook) {
         hook(this, grad_outputs);
@@ -379,7 +403,15 @@ void Function::ReceiveGradient(BackwardState &state,
 
     {
       autograd::NoGradGuard no_grad;
-      grad_inputs = Backward(grad_outputs);
+      auto *accumulator = state.can_transfer_leaf_gradients
+                              ? dynamic_cast<AccumulateGrad *>(this)
+                              : nullptr;
+      if (accumulator) {
+        CHECK_EQ(grad_outputs.size(), 1);
+        accumulator->Accumulate(std::move(grad_outputs.front()), true);
+      } else {
+        grad_inputs = Backward(grad_outputs);
+      }
     }
     CHECK_EQ(grad_inputs.size(), next_functions.size());
     for (const auto &hook : backward_post_hooks_) {

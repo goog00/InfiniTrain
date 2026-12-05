@@ -2,12 +2,14 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <memory>
 #include <numeric>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -15,6 +17,9 @@
 #include "gtest/gtest.h"
 
 #include "infini_train/include/autograd/accumulate.h"
+#include "infini_train/include/autograd/function.h"
+#include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/core/runtime/runtime_common.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -188,6 +193,78 @@ TEST_P(TensorViewTest, FirstGradientIsolatesParametersWithOverlappingInputs) {
   first->grad_accumulator()->Backward({next});
   test::ExpectTensorFloatEqual(first->grad(), {11, 12, 13});
   test::ExpectTensorFloatEqual(second->grad(), {2, 3, 4});
+}
+
+class MaterializeGradient : public autograd::Function {
+ public:
+  MaterializeGradient(core::Stream *other_stream,
+                      std::shared_ptr<Tensor> *alias)
+      : other_stream_(other_stream), alias_(alias) {}
+
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override {
+    return {inputs.front()->ContiguousCopy()};
+  }
+
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override {
+    auto gradient = grad_outputs.front()->ContiguousCopy();
+    if (other_stream_) {
+      gradient->RecordStream(other_stream_);
+    }
+    if (alias_) {
+      *alias_ = gradient->Detach();
+    }
+    storage_address_ = reinterpret_cast<uintptr_t>(gradient->StorageIdentity());
+    return {std::move(gradient)};
+  }
+
+  uintptr_t storage_address() const { return storage_address_; }
+
+ private:
+  core::Stream *other_stream_;
+  std::shared_ptr<Tensor> *alias_;
+  uintptr_t storage_address_ = 0;
+};
+
+TEST_P(TensorViewTest, FirstGradientEngineTransfersEligibleCudaStorage) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) {
+    GTEST_SKIP() << "CUDA-only first gradient reuse";
+  }
+  auto *impl = core::GetDeviceGuardImpl(device.type());
+  const std::unique_ptr<core::Stream> other_stream(impl->CreateStream(device));
+  const auto *value = std::getenv("INFINITRAIN_REUSE_FIRST_GRAD");
+  const bool reuse_enabled = value && std::string_view(value) == "1";
+
+  auto check_storage = [&](core::Stream *stream, bool register_hook,
+                           std::shared_ptr<Tensor> *alias, bool expect_reuse) {
+    const std::vector<int64_t> shape{2, 2};
+    const float values[] = {1, 2, 3, 4};
+    auto parameter =
+        std::make_shared<Tensor>(shape, DataType::kFLOAT32, device, true);
+    parameter->Fill(0);
+    auto producer = std::make_shared<MaterializeGradient>(stream, alias);
+    auto output = producer->Apply({parameter}).front();
+    if (register_hook) {
+      producer->RegisterBackwardPostHook(
+          [](auto *, const auto &, const auto &) {});
+    }
+    output->Backward(
+        std::make_shared<Tensor>(values, shape, DataType::kFLOAT32, device));
+    ASSERT_NE(parameter->grad(), nullptr);
+    EXPECT_NE(producer->storage_address(), 0u);
+    const auto stored =
+        reinterpret_cast<uintptr_t>(parameter->grad()->StorageIdentity());
+    EXPECT_EQ(stored == producer->storage_address(), expect_reuse);
+    test::ExpectTensorFloatEqual(parameter->grad(), {1, 2, 3, 4});
+  };
+
+  check_storage(nullptr, false, nullptr, reuse_enabled);
+  check_storage(nullptr, true, nullptr, false);
+  check_storage(other_stream.get(), false, nullptr, false);
+  std::shared_ptr<Tensor> alias;
+  check_storage(nullptr, false, &alias, false);
 }
 
 TEST_P(TensorViewTest, PrecisionCheckReadsExpandedCpuValues) {

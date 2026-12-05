@@ -288,6 +288,9 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
  private:
   friend class autograd::AccumulateGrad;
   friend class core::TensorAccessGuard;
+
+  bool CanReuseAsCudaGradient() const;
+
   std::shared_ptr<TensorBuffer> buffer_;
   size_t offset_ = 0;
   std::vector<int64_t> dims_;
